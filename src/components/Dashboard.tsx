@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarRange, CheckCircle2, CreditCard, DollarSign, FileText, FolderOpen, HardDrive, RefreshCw, Sparkles, TrendingDown, TrendingUp, Calendar, Clock, Settings, Wallet, Signal } from 'lucide-react';
+import { CalendarRange, CheckCircle2, CreditCard, DollarSign, FileText, FolderOpen, HardDrive, RefreshCw, Sparkles, TrendingDown, TrendingUp, Calendar, Clock, Settings, Wallet, Signal, Target } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { parseCsvContents, Transaction } from '../utils/parseCsv';
 import DividendCalendar from './DividendCalendar';
@@ -8,10 +8,15 @@ import FileWatcherConfig from './FileWatcherConfig';
 import SpendingDashboard from './SpendingDashboard';
 import WealthsimplePanel from './WealthsimplePanel';
 import ButterflyAnalysisPanel from './ButterflyAnalysisPanel';
+import BfiPanel from './BfiPanel';
+import MacroPanel from './MacroPanel';
+import DividendWindowPanel from './DividendWindowPanel';
+import AllocationPanel from './AllocationPanel';
+import CoveredCallNavPanel from './CoveredCallNavPanel';
 
 type ImportedFile = { id: string; name: string; size?: string; fullPath?: string };
 type ChartMode = 'cad' | 'usd' | 'totalCad';
-type ViewMode = 'dashboard' | 'dividends' | 'schedules' | 'watcher' | 'spending' | 'wealthsimple' | 'analysis';
+type ViewMode = 'dashboard' | 'dividends' | 'schedules' | 'watcher' | 'spending' | 'wealthsimple' | 'analysis' | 'bfi' | 'macro' | 'windows' | 'allocation' | 'cc-nav';
 type InsightBlock = { headline?: string; summary?: string; increaseDrivers?: string[]; decreaseDrivers?: string[]; watchlist?: string[] };
 type MonthSummary = { count: number; cadTotal: number; usdTotal: number; totalInCad: number; topTickers: Array<{ ticker: string; amountInCad: number }> };
 type TickerDelta = { ticker: string; deltaInCad: number };
@@ -52,6 +57,7 @@ export default function Dashboard() {
   const [insightsError, setInsightsError] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>('dashboard');
   const [isCalendarAuthed, setIsCalendarAuthed] = useState(false);
+  const [v2Preview, setV2Preview] = useState(false);
 
   useEffect(() => {
     const fetchRate = async () => {
@@ -182,7 +188,13 @@ export default function Dashboard() {
       <div className="mx-auto flex max-w-7xl flex-col gap-6">
         <header className="flex flex-col gap-4 rounded-[28px] border border-slate-200/80 bg-white/90 p-6 shadow-sm backdrop-blur md:flex-row md:items-center md:justify-between">
           <div><p className="text-sm font-semibold uppercase tracking-[0.24em] text-teal-700">Investment Income</p><h1 className="mt-2 text-3xl font-bold text-slate-950">Dividend Dashboard</h1><p className="mt-2 text-sm text-slate-600">Point the app at your local finance folder to analyze dividend income across all CSV statements.</p></div>
-          <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">USD to CAD</p><div className="mt-1 flex items-center gap-2"><input type="number" step="0.0001" min="0" value={exchangeRate} onChange={(e) => setExchangeRate(Number(e.target.value) || 0)} className="w-28 border-none bg-transparent text-lg font-semibold text-slate-900 outline-none" /><span className="text-xs text-slate-500">Live rate</span></div></div>{isFetchingRate ? <RefreshCw className="h-4 w-4 animate-spin text-slate-400" /> : <div className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-100 text-emerald-600"><CheckCircle2 className="h-4 w-4" /></div>}</div>
+          <div className="flex flex-col gap-3 md:items-end">
+            <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">USD to CAD</p><div className="mt-1 flex items-center gap-2"><input type="number" step="0.0001" min="0" value={exchangeRate} onChange={(e) => setExchangeRate(Number(e.target.value) || 0)} className="w-28 border-none bg-transparent text-lg font-semibold text-slate-900 outline-none" /><span className="text-xs text-slate-500">Live rate</span></div></div>{isFetchingRate ? <RefreshCw className="h-4 w-4 animate-spin text-slate-400" /> : <div className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-100 text-emerald-600"><CheckCircle2 className="h-4 w-4" /></div>}</div>
+            <button onClick={() => setV2Preview((value) => !value)} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${v2Preview ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
+              <Signal className="h-4 w-4" />
+              Preview Engine V2: {v2Preview ? 'On' : 'Off'}
+            </button>
+          </div>
         </header>
 
         {/* Tab Navigation */}
@@ -264,6 +276,61 @@ export default function Dashboard() {
             <Signal className="h-4 w-4" />
             Butterfly
           </button>
+          <button
+            onClick={() => setViewMode('bfi')}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              viewMode === 'bfi'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <Signal className="h-4 w-4" />
+            BFI Scores
+          </button>
+          <button
+            onClick={() => setViewMode('macro')}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              viewMode === 'macro'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <TrendingUp className="h-4 w-4" />
+            Macro
+          </button>
+          <button
+            onClick={() => setViewMode('windows')}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              viewMode === 'windows'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <Calendar className="h-4 w-4" />
+            Windows
+          </button>
+          <button
+            onClick={() => setViewMode('allocation')}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              viewMode === 'allocation'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <Target className="h-4 w-4" />
+            Allocation
+          </button>
+          <button
+            onClick={() => setViewMode('cc-nav')}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              viewMode === 'cc-nav'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <TrendingDown className="h-4 w-4" />
+            CC NAV
+          </button>
         </div>
         
         {viewMode === 'dashboard' && (
@@ -316,6 +383,36 @@ export default function Dashboard() {
           {viewMode === 'analysis' && (
             <div className="col-span-full">
               <ButterflyAnalysisPanel />
+            </div>
+          )}
+
+          {viewMode === 'bfi' && (
+            <div className="col-span-full">
+              <BfiPanel useV2={v2Preview} />
+            </div>
+          )}
+
+          {viewMode === 'macro' && (
+            <div className="col-span-full">
+              <MacroPanel />
+            </div>
+          )}
+
+          {viewMode === 'windows' && (
+            <div className="col-span-full">
+              <DividendWindowPanel />
+            </div>
+          )}
+
+          {viewMode === 'allocation' && (
+            <div className="col-span-full">
+              <AllocationPanel useV2={v2Preview} />
+            </div>
+          )}
+
+          {viewMode === 'cc-nav' && (
+            <div className="col-span-full">
+              <CoveredCallNavPanel />
             </div>
           )}
 

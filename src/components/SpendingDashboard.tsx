@@ -8,6 +8,7 @@ import {
   CartesianGrid, Cell, Line, LineChart, Pie, PieChart,
   ResponsiveContainer, Tooltip, XAxis, YAxis, Legend,
 } from 'recharts';
+import InfoTip from './InfoTip';
 
 // --- Types ---
 interface CategoryAnalysis {
@@ -228,7 +229,10 @@ export default function SpendingDashboard() {
           </div>
           <div>
             <p className="text-sm font-semibold uppercase tracking-[0.24em] text-rose-700">Spending Analysis</p>
-            <h2 className="text-xl font-bold text-slate-900">支出分析</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-xl font-bold text-slate-900">支出分析</h2>
+              <InfoTip content="交易分类和支出分析。转账和入金自动标记并排除在消费计算之外。点击分类可钻取到具体交易明细。" title="支出分析" />
+            </div>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-3">

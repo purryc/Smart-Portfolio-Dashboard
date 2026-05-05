@@ -1,6 +1,12 @@
 import { v4 as uuidv4 } from 'uuid';
 import { defaultMacroSignals, getTickerCoefficients, MATRIX_TICKERS } from './macro-matrix';
-import type { BfiScore, MacroSignal, SensitivityCoefficient } from './types';
+import type { BfiScore, MacroSignal, SensitivityCoefficient, PortfolioHoldingInput } from './types';
+import type { FactorContribution } from './v2/core/types.ts';
+import type { Slice } from './v2/core/slice.ts';
+import { LegacyMatrixAlphaModel } from './v2/alpha/legacy-matrix.ts';
+import { MacroRegressionAlphaModel } from './v2/alpha/macro-regression.ts';
+import { MomentumAlphaModel } from './v2/alpha/momentum.ts';
+import { insightsToBfiScore } from './v2/adapters/bfi.ts';
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const round = (value: number, digits = 2) => {
@@ -54,6 +60,46 @@ export function calculateBfiScores(signals: MacroSignal[] = defaultMacroSignals(
   const uniqueTickers = Array.from(new Set(tickers.map((ticker) => ticker.toUpperCase().replace(/-/g, '.'))));
   return uniqueTickers
     .map((ticker) => calculateBfiForTicker(ticker, signals))
+    .sort((a, b) => b.overall_score - a.overall_score || a.ticker.localeCompare(b.ticker));
+}
+
+export async function calculateBfiScoresV2(
+  signals: MacroSignal[] = defaultMacroSignals(),
+  tickers: string[] = MATRIX_TICKERS,
+  holdings: PortfolioHoldingInput[] = [],
+  slice?: Partial<Slice>,
+): Promise<BfiScore[]> {
+  const uniqueTickers = Array.from(new Set(tickers.map((ticker) => ticker.toUpperCase().replace(/-/g, '.'))));
+  const asOf = slice?.as_of || new Date().toISOString().slice(0, 10);
+  const v2Slice: Slice = {
+    as_of: asOf,
+    frequency: slice?.frequency || 'monthly',
+    prices: slice?.prices || new Map(),
+    macro: slice?.macro || new Map(),
+    fundamentals: slice?.fundamentals || new Map(),
+    factors: slice?.factors || new Map(),
+  };
+
+  const models = [new LegacyMatrixAlphaModel(), new MacroRegressionAlphaModel(), new MomentumAlphaModel()];
+  const insights = (await Promise.all(models.map((model) => model.generate(v2Slice, uniqueTickers)))).flat();
+  const signalMap = new Map(signals.map((signal) => [signal.signal_type, signal]));
+  const factorContribs: FactorContribution[] = uniqueTickers.flatMap((ticker) => getTickerCoefficients(ticker).map((coefficient) => {
+    const probability = normalizeProbability(signalMap.get(coefficient.factor)?.probability ?? 0.5);
+    return {
+      factor_name: coefficient.factor,
+      ticker,
+      value: coefficient.coefficient,
+      beta: coefficient.coefficient,
+      signal_prob: probability,
+      contribution: round(coefficient.coefficient * probability, 4),
+      rationale: coefficient.rationale,
+      as_of: asOf,
+      metadata: { holdings_count: holdings.length },
+    };
+  }));
+
+  return uniqueTickers
+    .map((ticker) => insightsToBfiScore(ticker, insights, factorContribs))
     .sort((a, b) => b.overall_score - a.overall_score || a.ticker.localeCompare(b.ticker));
 }
 

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, CheckCircle2, Lock, RefreshCw, ShieldCheck, Users, Wallet } from 'lucide-react';
+import InfoTip from './InfoTip';
 
 interface Holding {
   holding_key?: string;
@@ -146,7 +147,10 @@ export default function WealthsimplePanel() {
             </div>
             <div>
               <p className="text-sm font-semibold uppercase tracking-[0.24em] text-emerald-700">Wealthsimple Canada</p>
-              <h2 className="text-xl font-bold text-slate-950">Holdings Sync</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-xl font-bold text-slate-950">Holdings Sync</h2>
+                <InfoTip content="Wealthsimple账户概览，展示4层组合：L1(ETF核心)、L2(私人信贷/MFG)、L3(直接指数化)、L4(加密资产)。市值在每次同步后更新。" title="Holdings Sync" />
+              </div>
               <p className="text-sm text-slate-500">Uses separate local sessions for family Wealthsimple accounts.</p>
             </div>
           </div>

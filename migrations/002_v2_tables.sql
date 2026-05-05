@@ -44,3 +44,18 @@ CREATE TABLE IF NOT EXISTS factor_definitions (
 
 CREATE INDEX IF NOT EXISTS idx_prices_date ON prices(date);
 CREATE INDEX IF NOT EXISTS idx_macro_series_date ON macro_series(date, factor_id);
+
+CREATE TABLE IF NOT EXISTS cc_nav_analysis (
+  ticker TEXT NOT NULL,
+  period_start TEXT NOT NULL,
+  period_end TEXT NOT NULL,
+  report_json TEXT NOT NULL,
+  verdict TEXT NOT NULL,
+  real_yield_pct REAL NOT NULL,
+  nav_erosion_annual_pct REAL NOT NULL,
+  data_quality TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (ticker, period_start, period_end)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_nav_analysis_ticker ON cc_nav_analysis(ticker, period_end);

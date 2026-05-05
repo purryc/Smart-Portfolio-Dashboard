@@ -5,7 +5,7 @@ const round = (value: number, digits = 2) => {
   return Math.round(value * factor) / factor;
 };
 
-const SECTOR_BY_TICKER: Record<string, string> = {
+export const SECTOR_BY_TICKER: Record<string, string> = {
   XDIV: 'Dividend Equity',
   XEI: 'Dividend Equity',
   VDY: 'Dividend Equity',
@@ -58,7 +58,7 @@ export function portfolioLayer(holding: PortfolioHoldingInput): 1 | 2 | 3 | 4 {
   return 1;
 }
 
-export function analyzePortfolioHealth(holdings: PortfolioHoldingInput[]): PortfolioHealth {
+export function computeLayers(holdings: PortfolioHoldingInput[]) {
   const visible = holdings.filter((holding) => Number(holding.market_value || 0) > 0 || Number(holding.shares || 0) > 0);
   const totalValue = visible.reduce((sum, holding) => sum + Number(holding.market_value || 0), 0);
   const labels: Record<1 | 2 | 3 | 4, string> = {
@@ -68,7 +68,7 @@ export function analyzePortfolioHealth(holdings: PortfolioHoldingInput[]): Portf
     4: 'Self-custodied and crypto',
   };
 
-  const layers = ([1, 2, 3, 4] as const).map((layer) => {
+  return ([1, 2, 3, 4] as const).map((layer) => {
     const layerHoldings = visible.filter((holding) => portfolioLayer(holding) === layer);
     const layerValue = layerHoldings.reduce((sum, holding) => sum + Number(holding.market_value || 0), 0);
     return {
@@ -79,7 +79,10 @@ export function analyzePortfolioHealth(holdings: PortfolioHoldingInput[]): Portf
       pct_of_portfolio: totalValue > 0 ? round((layerValue / totalValue) * 100) : 0,
     };
   });
+}
 
+export function computeSectorConcentrations(holdings: PortfolioHoldingInput[]) {
+  const visible = holdings.filter((holding) => Number(holding.market_value || 0) > 0 || Number(holding.shares || 0) > 0);
   const layer1 = visible.filter((holding) => portfolioLayer(holding) === 1);
   const layer1Value = layer1.reduce((sum, holding) => sum + Number(holding.market_value || 0), 0);
   const bySector = new Map<string, { total: number; holdings: string[] }>();
@@ -92,7 +95,7 @@ export function analyzePortfolioHealth(holdings: PortfolioHoldingInput[]): Portf
     bySector.set(sector, current);
   }
 
-  const sector_concentrations = Array.from(bySector.entries()).map(([sector, item]) => {
+  return Array.from(bySector.entries()).map(([sector, item]) => {
     const pct = layer1Value > 0 ? (item.total / layer1Value) * 100 : 0;
     return {
       sector,
@@ -102,6 +105,13 @@ export function analyzePortfolioHealth(holdings: PortfolioHoldingInput[]): Portf
       holdings: Array.from(new Set(item.holdings)).sort(),
     };
   }).sort((a, b) => b.total_value - a.total_value);
+}
+
+export function analyzePortfolioHealth(holdings: PortfolioHoldingInput[]): PortfolioHealth {
+  const visible = holdings.filter((holding) => Number(holding.market_value || 0) > 0 || Number(holding.shares || 0) > 0);
+  const totalValue = visible.reduce((sum, holding) => sum + Number(holding.market_value || 0), 0);
+  const layers = computeLayers(visible);
+  const sector_concentrations = computeSectorConcentrations(visible);
 
   const tlh_opportunities = visible.flatMap((holding) => {
     const cost = Number(holding.cost_basis || 0);

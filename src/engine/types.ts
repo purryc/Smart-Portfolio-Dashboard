@@ -133,3 +133,5 @@ export interface RebalanceItem {
   action: 'buy' | 'sell' | 'hold';
   threshold: number;
 }
+
+export type { Insight, TargetWeight } from './v2/core/slice.ts';

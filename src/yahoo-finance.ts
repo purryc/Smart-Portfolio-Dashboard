@@ -13,6 +13,23 @@ export interface YahooDividendData {
 interface YahooHistoryResponse {
   chart?: {
     result?: Array<{
+      timestamp?: number[];
+      meta?: {
+        regularMarketPrice?: number;
+        currency?: string;
+      };
+      indicators?: {
+        quote?: Array<{
+          open?: Array<number | null>;
+          high?: Array<number | null>;
+          low?: Array<number | null>;
+          close?: Array<number | null>;
+          volume?: Array<number | null>;
+        }>;
+        adjclose?: Array<{
+          adjclose?: Array<number | null>;
+        }>;
+      };
       events?: {
         dividends?: Record<string, {
           amount: number;
@@ -21,6 +38,21 @@ interface YahooHistoryResponse {
       };
     }>;
   };
+}
+
+export interface YahooPriceBar {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  adj_close: number;
+  volume: number;
+}
+
+export interface YahooDividendEvent {
+  date: string;
+  amount: number;
 }
 
 /**
@@ -157,4 +189,59 @@ export async function fetchDividendsForTickers(tickers: string[]): Promise<Recor
   }
   
   return results;
+}
+
+export async function fetchYahooPriceHistory(ticker: string, start: string, end: string): Promise<YahooPriceBar[]> {
+  const period1 = Math.floor(new Date(`${start}T00:00:00.000Z`).getTime() / 1000);
+  const period2 = Math.floor(new Date(`${end}T23:59:59.000Z`).getTime() / 1000);
+  const url = new URL(`${YAHOO_FINANCE_API}/v8/finance/chart/${encodeURIComponent(ticker)}`);
+  url.searchParams.set('period1', String(period1));
+  url.searchParams.set('period2', String(period2));
+  url.searchParams.set('interval', '1d');
+  url.searchParams.set('events', 'history');
+  url.searchParams.set('includeAdjustedClose', 'true');
+
+  const response = await fetch(url.toString());
+  if (!response.ok) return [];
+  const data = await response.json() as YahooHistoryResponse;
+  const result = data.chart?.result?.[0];
+  const timestamps = result?.timestamp || [];
+  const quote = result?.indicators?.quote?.[0] || {};
+  const adjClose = result?.indicators?.adjclose?.[0]?.adjclose || [];
+
+  return timestamps.flatMap((timestamp, index) => {
+    const close = Number(quote.close?.[index]);
+    if (!Number.isFinite(close) || close <= 0) return [];
+    return [{
+      date: new Date(timestamp * 1000).toISOString().slice(0, 10),
+      open: Number(quote.open?.[index] ?? close),
+      high: Number(quote.high?.[index] ?? close),
+      low: Number(quote.low?.[index] ?? close),
+      close,
+      adj_close: Number(adjClose[index] ?? close),
+      volume: Number(quote.volume?.[index] ?? 0),
+    }];
+  });
+}
+
+export async function fetchYahooDividendHistory(ticker: string, start: string, end: string): Promise<YahooDividendEvent[]> {
+  const period1 = Math.floor(new Date(`${start}T00:00:00.000Z`).getTime() / 1000);
+  const period2 = Math.floor(new Date(`${end}T23:59:59.000Z`).getTime() / 1000);
+  const url = new URL(`${YAHOO_FINANCE_API}/v8/finance/chart/${encodeURIComponent(ticker)}`);
+  url.searchParams.set('period1', String(period1));
+  url.searchParams.set('period2', String(period2));
+  url.searchParams.set('interval', '1d');
+  url.searchParams.set('events', 'div');
+
+  const response = await fetch(url.toString());
+  if (!response.ok) return [];
+  const data = await response.json() as YahooHistoryResponse;
+  const dividends = data.chart?.result?.[0]?.events?.dividends || {};
+  return Object.values(dividends)
+    .map((event) => ({
+      date: new Date(event.date * 1000).toISOString().slice(0, 10),
+      amount: Number(event.amount || 0),
+    }))
+    .filter((event) => event.amount > 0 && event.date >= start && event.date <= end)
+    .sort((a, b) => a.date.localeCompare(b.date));
 }

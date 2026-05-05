@@ -1,5 +1,9 @@
 import type { MacroFactor, MacroSignal, SensitivityCoefficient } from './types';
 
+/**
+ * @deprecated Engine V2 uses data-driven alpha models. This matrix remains as a
+ * compatibility fallback through LegacyMatrixAlphaModel.
+ */
 export const MACRO_FACTORS: MacroFactor[] = [
   'interest_rate_hike',
   'interest_rate_cut',
@@ -25,6 +29,7 @@ export const MACRO_FACTORS: MacroFactor[] = [
   'china_stimulus',
 ];
 
+/** @deprecated Use src/engine/v2/universe/default-universe.ts for new V2 code. */
 export const MATRIX_TICKERS = [
   'XDIV', 'XEI', 'EIT.UN', 'ECHI', 'VDY', 'ZWC', 'HHL', 'LIFE',
   'ZRE', 'XEG', 'ENCC', 'CASH', 'PSA', 'CBIL', 'CGL.C', 'CEF',

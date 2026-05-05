@@ -1,23 +1,25 @@
-# Engine V2 Phase 1 Plan
+# Engine V2 Phase 2 Plan
 
 ## Implementation Steps
 
-1. Read the Engine V2 design document and current engine type/style references.
-2. Create Spec Kit artifacts under `specs/engine-v2/`.
-3. Add core V2 type modules.
-4. Add factor operators, parser, registry, and built-in library.
-5. Add data processors, SQLite storage, and `DataHandler`.
-6. Add migration DDL for V2 tables.
-7. Verify TypeScript with `npx tsc --noEmit`.
-8. Verify direct type import with `npx tsx -e "import { Slice } from \"./src/engine/v2/core/slice.ts\"; console.log(\"types ok\")"`.
-9. Commit with the requested message.
+1. Preserve Phase 1 V2 core, factor, and data files.
+2. Add alpha models: legacy matrix wrapper, macro regression, and momentum.
+3. Add portfolio construction models: insight weighted, layered budget, and composite.
+4. Add layered risk manager and risk rules for max position, sector cap, layer budget, volatility target, drawdown, and TLH.
+5. Add target rebalance execution and legacy adapters for BFI, allocation, and TLH.
+6. Add covered-call NAV analyzer backed by Yahoo price/dividend history and `cc_nav_analysis`.
+7. Add `/api/v2/*` routes and keep V1 routes unchanged.
+8. Add V2 preview toggle and covered-call NAV UI panel.
+9. Verify with `npx tsc --noEmit` and import smoke tests where the local sandbox permits.
+10. Commit with the requested message.
 
 ## Constraints
 
-- Do not edit existing files in `src/engine/`, `src/`, or `server.ts`.
-- Keep implementation independent from the current BFI/macro matrix runtime.
-- Prefer small, explicit TypeScript modules that can be used by Phase 2 adapters.
+- Do not modify existing V2 Phase 1 core, factor, or data contracts.
+- Keep V1 engine behavior available and default the V2 UI preview off.
+- Use `.ts` extensions on new TypeScript imports.
+- Prefer additive modules under `src/engine/v2/`.
 
 ## Validation
 
-The Phase 1 skeleton is considered complete when all requested modules exist, the project type-checks, direct `.ts` imports work under the existing tsconfig, and the changes are committed.
+Phase 2 is considered complete when the requested V2 modules exist, the covered-call NAV analyzer can be reached through `/api/v2/cc-nav`, V2 BFI/allocation routes return legacy-compatible shapes, the React preview toggle switches those data sources, TypeScript passes, and the changes are committed.

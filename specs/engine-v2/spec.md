@@ -1,4 +1,21 @@
-# Engine V2 Phase 1 Specification
+# Engine V2 Specification
+
+## Phase 2 Addendum
+
+Phase 2 runs Engine V2 in parallel with the existing V1 engine. V1 routes and calculations remain available by default. The UI exposes a disabled-by-default `Preview Engine V2` toggle that switches BFI and allocation panels to `/api/v2/*` routes while preserving legacy response shapes through adapters.
+
+Phase 2 adds:
+
+- Alpha models under `src/engine/v2/alpha/`.
+- Portfolio construction under `src/engine/v2/portfolio/`.
+- Risk management rules under `src/engine/v2/risk/`.
+- Target rebalance execution under `src/engine/v2/execution/`.
+- Legacy adapters under `src/engine/v2/adapters/`.
+- Covered-call NAV analysis under `src/engine/v2/analyzers/covered-call-nav.ts`.
+- A `cc_nav_analysis` SQLite table.
+- A `CoveredCallNavPanel` UI view and `/api/v2/cc-nav` route.
+
+The covered-call NAV report estimates price return, dividend return, total return, annualized NAV erosion, headline yield, real yield, and DRIP-versus-cash outcomes for held covered-call ETFs.
 
 ## Goal
 

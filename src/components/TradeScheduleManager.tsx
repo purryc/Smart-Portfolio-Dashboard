@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, CheckCircle2, Calendar, RefreshCw } from 'lucide-react';
+import InfoTip from './InfoTip';
 
 interface TradeSchedule {
   id: string;
@@ -162,7 +163,10 @@ export default function TradeScheduleManager({ isCalendarAuthed = false }: Trade
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-        <h3 className="text-lg font-semibold text-slate-900">Trade Planning Schedule</h3>
+        <div className="flex items-center gap-2">
+          <h3 className="text-lg font-semibold text-slate-900">Trade Planning Schedule</h3>
+          <InfoTip content="在指定日期执行定时交易。交易可以同步到Google日历。已计划的交易会计入现金流预测。" title="Trade Planning Schedule" />
+        </div>
         <button
           onClick={() => setShowForm(!showForm)}
           className="inline-flex gap-2 rounded-2xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-teal-800"

@@ -44,11 +44,27 @@ import { fetchDividendFromYahoo, fetchDividendsForTickers } from './src/yahoo-fi
 import { createTradeCalendarEvent, deleteTradeCalendarEvent } from './src/google-calendar';
 import { startFileWatcher, stopFileWatcher, getWatcherStatus, manualScanFolder } from './src/file-watcher';
 import { categorizeTransaction, extractMerchant, isExpense, invalidateCache as invalidateCategorizerCache } from './src/spending-categorizer';
-import { calculateBfiForTicker, calculateBfiScores, bfiScoreToRow } from './src/engine/bfi-calculator';
+import { calculateBfiForTicker, calculateBfiScores, calculateBfiScoresV2, bfiScoreToRow } from './src/engine/bfi-calculator';
 import { defaultMacroSignals, MACRO_FACTORS, MATRIX_TICKERS } from './src/engine/macro-matrix';
 import { buildDividendWindow, dividendWindowToRow } from './src/engine/dividend-window';
 import { analyzePortfolioHealth, buildRebalancePlan } from './src/engine/portfolio-health';
 import type { MacroFactor, MacroSignal, TargetAllocation } from './src/engine/types';
+import { DEFAULT_FACTORS } from './src/engine/v2/factors/library.ts';
+import { LegacyMatrixAlphaModel } from './src/engine/v2/alpha/legacy-matrix.ts';
+import { MacroRegressionAlphaModel } from './src/engine/v2/alpha/macro-regression.ts';
+import { MomentumAlphaModel } from './src/engine/v2/alpha/momentum.ts';
+import { LayeredBudgetConstruction } from './src/engine/v2/portfolio/layered-budget.ts';
+import { LayeredRiskManager } from './src/engine/v2/risk/manager.ts';
+import { MaxPositionRule } from './src/engine/v2/risk/rules/max-position.ts';
+import { SectorCapRule } from './src/engine/v2/risk/rules/sector-cap.ts';
+import { LayerBudgetRule } from './src/engine/v2/risk/rules/layer-budget.ts';
+import { VolatilityTargetRule } from './src/engine/v2/risk/rules/vol-target.ts';
+import { DrawdownCircuitBreakerRule } from './src/engine/v2/risk/rules/drawdown.ts';
+import { TaxLossHarvestingRule } from './src/engine/v2/risk/rules/tlh.ts';
+import { TargetRebalanceExecution } from './src/engine/v2/execution/target-rebalance.ts';
+import { toLegacyAllocation } from './src/engine/v2/adapters/allocation.ts';
+import { NavAnalyzer } from './src/engine/v2/analyzers/covered-call-nav.ts';
+import type { Insight, Slice } from './src/engine/v2/core/slice.ts';
 const envSearchDirs = [
   process.env.APP_ENV_DIR,
   process.env.PORTABLE_EXECUTABLE_DIR,
@@ -1460,6 +1476,114 @@ const allocationTargets = (): TargetAllocation[] => {
       strategy: 'seeded from portfolio target',
     }));
 };
+
+const buildV2Slice = (): Slice => ({
+  as_of: new Date().toISOString().slice(0, 10),
+  frequency: 'monthly',
+  prices: new Map(),
+  macro: new Map(),
+  fundamentals: new Map(),
+  factors: new Map(),
+});
+
+const generateV2Insights = async (tickers: string[]): Promise<Insight[]> => {
+  const slice = buildV2Slice();
+  const models = [new LegacyMatrixAlphaModel(), new MacroRegressionAlphaModel(), new MomentumAlphaModel()];
+  return (await Promise.all(models.map((model) => model.generate(slice, tickers)))).flat();
+};
+
+const buildV2Targets = async () => {
+  const holdings = getPortfolioHoldings();
+  const holdingTickers = holdings.map((holding) => holding.ticker.toUpperCase());
+  const tickers = Array.from(new Set([...MATRIX_TICKERS, ...holdingTickers]));
+  const slice = buildV2Slice();
+  const insights = await generateV2Insights(tickers);
+  const constructed = await new LayeredBudgetConstruction().build(insights, holdings, slice);
+  const adjusted = await new LayeredRiskManager([
+    new MaxPositionRule(0.12),
+    new SectorCapRule(),
+    new LayerBudgetRule(),
+    new VolatilityTargetRule(0.15, 0.16),
+    new DrawdownCircuitBreakerRule(),
+    new TaxLossHarvestingRule(),
+  ]).adjust(constructed, holdings, slice);
+  return { holdings, tickers, slice, insights, constructed, adjusted };
+};
+
+app.get('/api/v2/factors', (req, res) => {
+  try {
+    res.json({ generatedAt: new Date().toISOString(), factors: DEFAULT_FACTORS });
+  } catch (error) {
+    console.error('V2 factors error:', error);
+    res.status(500).json({ error: 'Failed to fetch V2 factors.' });
+  }
+});
+
+app.get('/api/v2/insights', async (req, res) => {
+  try {
+    const requested = typeof req.query.ticker === 'string' ? [req.query.ticker.toUpperCase().replace(/-/g, '.')] : [];
+    const holdingTickers = getPortfolioHoldings().map((holding) => holding.ticker.toUpperCase());
+    const tickers = requested.length ? requested : Array.from(new Set([...MATRIX_TICKERS, ...holdingTickers]));
+    res.json({ generatedAt: new Date().toISOString(), insights: await generateV2Insights(tickers) });
+  } catch (error) {
+    console.error('V2 insights error:', error);
+    res.status(500).json({ error: 'Failed to generate V2 insights.' });
+  }
+});
+
+app.get('/api/v2/bfi/scores', async (req, res) => {
+  try {
+    const holdings = getPortfolioHoldings();
+    const holdingTickers = holdings.map((holding) => holding.ticker.toUpperCase());
+    const tickers = Array.from(new Set([...MATRIX_TICKERS, ...holdingTickers]));
+    const scores = await calculateBfiScoresV2(getPhase1MacroSignals(), tickers, holdings);
+    res.json({ generatedAt: new Date().toISOString(), scores });
+  } catch (error) {
+    console.error('V2 BFI scores error:', error);
+    res.status(500).json({ error: 'Failed to calculate V2 BFI scores.' });
+  }
+});
+
+app.get('/api/v2/allocation/targets', async (req, res) => {
+  try {
+    const { adjusted } = await buildV2Targets();
+    res.json({ generatedAt: new Date().toISOString(), targets: toLegacyAllocation(adjusted) });
+  } catch (error) {
+    console.error('V2 allocation targets error:', error);
+    res.status(500).json({ error: 'Failed to build V2 allocation targets.' });
+  }
+});
+
+app.get('/api/v2/allocation/rebalance', async (req, res) => {
+  try {
+    const { holdings, adjusted } = await buildV2Targets();
+    const rebalance = await new TargetRebalanceExecution().plan(adjusted, holdings);
+    res.json({
+      generatedAt: new Date().toISOString(),
+      totalMarketValue: holdings.reduce((sum, holding) => sum + Number(holding.market_value || 0), 0),
+      targets: toLegacyAllocation(adjusted),
+      rebalance,
+    });
+  } catch (error) {
+    console.error('V2 allocation rebalance error:', error);
+    res.status(500).json({ error: 'Failed to build V2 rebalance plan.' });
+  }
+});
+
+app.get('/api/v2/cc-nav', async (req, res) => {
+  try {
+    const analyzer = new NavAnalyzer(initializeDb());
+    const holdings = getPortfolioHoldings();
+    const ticker = typeof req.query.ticker === 'string' ? req.query.ticker : '';
+    if (ticker) {
+      return res.json({ generatedAt: new Date().toISOString(), report: await analyzer.analyze(ticker, holdings) });
+    }
+    res.json({ generatedAt: new Date().toISOString(), reports: await analyzer.analyzeAll(holdings) });
+  } catch (error) {
+    console.error('CC NAV analysis error:', error);
+    res.status(500).json({ error: 'Failed to analyze covered-call NAV.' });
+  }
+});
 
 app.get('/api/allocation/targets', (req, res) => {
   try {

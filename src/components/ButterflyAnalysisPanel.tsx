@@ -1,71 +1,52 @@
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Newspaper, RefreshCw, Signal, TrendingUp } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Alert, Box, Button, Card, CardContent, Chip, CircularProgress, Typography } from '@mui/material';
+import { DollarSign, RefreshCw, Signal, TrendingDown, TrendingUp } from 'lucide-react';
+import type { BfiScore, MacroSignal, PortfolioHealth } from '../engine/types';
+import InfoTip from './InfoTip';
 
-interface MacroSignal {
-  label: string;
-  probability: number | null;
-  change24h: number;
-  trend: 'up' | 'down' | 'flat';
-  question: string;
-  volume: number;
-  portfolioImpact: Record<string, string>;
-}
+const panelSx = { bgcolor: '#1e293b', borderRadius: 2, border: '1px solid #334155', color: '#e2e8f0' };
+const tileSx = { bgcolor: '#0f172a', border: '1px solid #334155', borderRadius: 2, p: 2 };
 
-interface TechnicalSignal {
-  ticker: string;
-  price: number | null;
-  currency: string;
-  rsi: number | null;
-  sma20: number | null;
-  sma50: number | null;
-  macd: number | null;
-  trend: string;
-}
-
-interface NewsItem {
-  source: string;
-  title: string;
-  link: string;
-  publishedAt: string;
-}
-
-interface ButterflyAnalysis {
-  generatedAt: string;
-  signals: MacroSignal[];
-  technicals: TechnicalSignal[];
-  news: NewsItem[];
-  chain?: string[];
-  recommendations?: string[];
-}
-
-const money = (value: number, currency = 'CAD') => new Intl.NumberFormat('en-CA', {
-  style: 'currency',
-  currency,
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
-}).format(value);
-
-const impactClass = (value: string) => {
-  if (value === 'positive') return 'bg-emerald-100 text-emerald-700';
-  if (value === 'negative') return 'bg-rose-100 text-rose-700';
-  return 'bg-slate-100 text-slate-600';
+const scoreColor = (score: number) => {
+  if (score > 0.25) return '#22c55e';
+  if (score < -0.25) return '#ef4444';
+  return '#94a3b8';
 };
 
+const formatFactor = (value: string) => value.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+const normalizedProbability = (value: number) => (value > 1 ? value / 100 : value);
+const probabilityPct = (value: number) => `${Math.round(value > 1 ? value : value * 100)}%`;
+const money = (value: number) => new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD', maximumFractionDigits: 0 }).format(value);
+
 export default function ButterflyAnalysisPanel() {
-  const [analysis, setAnalysis] = useState<ButterflyAnalysis | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [scores, setScores] = useState<BfiScore[]>([]);
+  const [signals, setSignals] = useState<MacroSignal[]>([]);
+  const [health, setHealth] = useState<PortfolioHealth | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
   const fetchAnalysis = async () => {
     setLoading(true);
     setError('');
     try {
-      const response = await fetch(`/api/analysis/overview?refresh=${Date.now()}`);
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Failed to fetch analysis.');
-      setAnalysis(data);
+      const [bfiResponse, macroResponse, healthResponse] = await Promise.all([
+        fetch('/api/bfi/scores'),
+        fetch('/api/macro/signals'),
+        fetch('/api/portfolio/health'),
+      ]);
+      const [bfiData, macroData, healthData] = await Promise.all([
+        bfiResponse.json(),
+        macroResponse.json(),
+        healthResponse.json(),
+      ]);
+      if (!bfiResponse.ok) throw new Error(bfiData.error || 'Failed to fetch BFI scores.');
+      if (!macroResponse.ok) throw new Error(macroData.error || 'Failed to fetch macro signals.');
+      if (!healthResponse.ok) throw new Error(healthData.error || 'Failed to fetch portfolio health.');
+      setScores(Array.isArray(bfiData.scores) ? bfiData.scores : []);
+      setSignals(Array.isArray(macroData.signals) ? macroData.signals : []);
+      setHealth(healthData as PortfolioHealth);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch analysis.');
+      setError(err instanceof Error ? err.message : 'Failed to fetch butterfly analysis.');
     } finally {
       setLoading(false);
     }
@@ -75,113 +56,129 @@ export default function ButterflyAnalysisPanel() {
     void fetchAnalysis();
   }, []);
 
+  const positiveScores = useMemo(
+    () => scores.filter((score) => score.overall_score > 0).sort((a, b) => b.overall_score - a.overall_score).slice(0, 3),
+    [scores],
+  );
+  const negativeScores = useMemo(
+    () => scores.filter((score) => score.overall_score < 0).sort((a, b) => a.overall_score - b.overall_score).slice(0, 3),
+    [scores],
+  );
+  const compactSignals = useMemo(
+    () => signals.slice().sort((a, b) => Math.abs(0.5 - normalizedProbability(b.probability)) - Math.abs(0.5 - normalizedProbability(a.probability))).slice(0, 6),
+    [signals],
+  );
+
+  const scoreList = (items: BfiScore[], emptyText: string) => (
+    <Box sx={{ display: 'grid', gap: 1.25 }}>
+      {items.map((score) => (
+        <Box key={score.ticker} sx={{ ...tileSx, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2 }}>
+          <Box>
+            <Typography sx={{ color: '#f8fafc', fontWeight: 800 }}>{score.ticker}</Typography>
+            <Typography variant="body2" sx={{ color: '#94a3b8' }}>{score.breakdown.length} macro factors</Typography>
+          </Box>
+          <Chip
+            label={score.overall_score.toFixed(2)}
+            size="small"
+            sx={{ bgcolor: `${scoreColor(score.overall_score)}22`, color: scoreColor(score.overall_score), fontWeight: 800 }}
+          />
+        </Box>
+      ))}
+      {!items.length && <Typography variant="body2" sx={{ color: '#94a3b8' }}>{emptyText}</Typography>}
+    </Box>
+  );
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-4 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm md:flex-row md:items-center md:justify-between">
-        <div className="flex items-center gap-3">
-          <div className="rounded-2xl bg-indigo-100 p-3 text-indigo-700">
-            <Signal className="h-6 w-6" />
-          </div>
-          <div>
-            <p className="text-sm font-semibold uppercase tracking-[0.24em] text-indigo-700">Butterfly Effect</p>
-            <h2 className="text-xl font-bold text-slate-950">Macro to Portfolio Analysis</h2>
-            <p className="text-sm text-slate-500">Polymarket signals, Yahoo technicals, economic news, and portfolio notes.</p>
-          </div>
-        </div>
-        <button onClick={() => void fetchAnalysis()} disabled={loading} className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:bg-slate-400">
-          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      </div>
+    <Box sx={{ display: 'grid', gap: 3 }}>
+      <Card sx={panelSx}>
+        <CardContent>
+          <Box sx={{ display: 'flex', flexDirection: { xs: 'column', md: 'row' }, justifyContent: 'space-between', gap: 2 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+              <Signal size={24} color="#38bdf8" />
+              <Box>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                  <Typography variant="h6" sx={{ color: '#f8fafc', fontWeight: 800 }}>Butterfly Analysis</Typography>
+                  <InfoTip content="综合分析面板，汇总BFI评分、宏观信号和组合健康度指标。Top 3正负评分展示当前宏观环境下最适合/最不适合持仓的ETF。" title="Butterfly Analysis" />
+                </Box>
+                <Typography variant="body2" sx={{ color: '#94a3b8' }}>BFI scores, macro probabilities, and portfolio health context.</Typography>
+              </Box>
+            </Box>
+            <Button
+              variant="contained"
+              onClick={() => void fetchAnalysis()}
+              disabled={loading}
+              startIcon={<RefreshCw size={16} className={loading ? 'animate-spin' : ''} />}
+              sx={{ bgcolor: '#0f766e', '&:hover': { bgcolor: '#115e59' }, alignSelf: { xs: 'stretch', md: 'center' } }}
+            >
+              Refresh
+            </Button>
+          </Box>
+        </CardContent>
+      </Card>
 
-      {error && <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</div>}
+      {loading && <Card sx={panelSx}><CardContent><Box sx={{ display: 'flex', justifyContent: 'center', py: 6 }}><CircularProgress /></Box></CardContent></Card>}
+      {error && <Alert severity="error" sx={{ bgcolor: '#450a0a', color: '#fecaca' }}>{error}</Alert>}
 
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        {((analysis?.chain || analysis?.recommendations) || []).map((item, index) => (
-          <div key={index} className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-            <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
-              <AlertTriangle className="h-4 w-4 text-amber-600" />
-              Recommendation
-            </div>
-            <p className="text-sm leading-6 text-slate-600">{item}</p>
-          </div>
-        ))}
-      </section>
+      {!loading && !error && (
+        <>
+          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: 'repeat(3, minmax(0, 1fr))' }, gap: 3 }}>
+            <Card sx={panelSx}>
+              <CardContent>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
+                  <TrendingUp size={20} color="#22c55e" />
+                  <Typography sx={{ color: '#f8fafc', fontWeight: 800 }}>Top Positive Scores</Typography>
+                </Box>
+                {scoreList(positiveScores, 'No positive BFI scores.')}
+              </CardContent>
+            </Card>
 
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1.2fr_1fr]">
-        <div className="rounded-3xl border border-slate-200 bg-white shadow-sm">
-          <div className="border-b border-slate-200 px-6 py-5">
-            <h3 className="text-lg font-semibold text-slate-950">Polymarket Macro Signals</h3>
-            <p className="mt-1 text-sm text-slate-500">Six early-warning signals mapped to your ETF holdings.</p>
-          </div>
-          <div className="divide-y divide-slate-100">
-            {(analysis?.signals || []).map((signal) => (
-              <div key={signal.label} className="px-6 py-4">
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <p className="font-semibold text-slate-950">{signal.label}</p>
-                    <p className="mt-1 text-sm text-slate-500">{signal.question}</p>
-                  </div>
-                  <div className="text-right">
-                    <p className="text-2xl font-bold text-slate-950">{signal.probability === null ? '-' : `${signal.probability}%`}</p>
-                    <p className={`text-xs font-semibold ${signal.trend === 'up' ? 'text-rose-600' : signal.trend === 'down' ? 'text-emerald-600' : 'text-slate-400'}`}>
-                      {signal.trend === 'up' ? '↑' : signal.trend === 'down' ? '↓' : '→'} {signal.change24h >= 0 ? '+' : ''}{signal.change24h}% 24h
-                    </p>
-                  </div>
-                </div>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {Object.entries(signal.portfolioImpact).map(([ticker, impact]) => (
-                    <span key={ticker} className={`rounded-full px-2.5 py-1 text-xs font-semibold ${impactClass(impact)}`}>{ticker}: {impact}</span>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+            <Card sx={panelSx}>
+              <CardContent>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
+                  <TrendingDown size={20} color="#ef4444" />
+                  <Typography sx={{ color: '#f8fafc', fontWeight: 800 }}>Top Negative Scores</Typography>
+                </Box>
+                {scoreList(negativeScores, 'No negative BFI scores.')}
+              </CardContent>
+            </Card>
 
-        <div className="rounded-3xl border border-slate-200 bg-white shadow-sm">
-          <div className="border-b border-slate-200 px-6 py-5">
-            <h3 className="text-lg font-semibold text-slate-950">Technical Snapshot</h3>
-            <p className="mt-1 text-sm text-slate-500">RSI, MACD, and moving-average context from Yahoo chart data.</p>
-          </div>
-          <div className="divide-y divide-slate-100">
-            {(analysis?.technicals || []).map((item) => (
-              <div key={item.ticker} className="px-6 py-4">
-                <div className="flex items-center justify-between">
-                  <div className="font-semibold text-slate-950">{item.ticker}</div>
-                  <div className="text-sm font-semibold text-slate-700">{item.price ? money(item.price, item.currency) : '-'}</div>
-                </div>
-                <div className="mt-3 grid grid-cols-4 gap-2 text-xs">
-                  <div className="rounded-xl bg-slate-50 p-2"><span className="text-slate-400">RSI</span><p className="font-semibold text-slate-900">{item.rsi ?? '-'}</p></div>
-                  <div className="rounded-xl bg-slate-50 p-2"><span className="text-slate-400">MACD</span><p className="font-semibold text-slate-900">{item.macd ?? '-'}</p></div>
-                  <div className="rounded-xl bg-slate-50 p-2"><span className="text-slate-400">SMA20</span><p className="font-semibold text-slate-900">{item.sma20 ?? '-'}</p></div>
-                  <div className="rounded-xl bg-slate-50 p-2"><span className="text-slate-400">Trend</span><p className="font-semibold text-slate-900">{item.trend}</p></div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
+            <Card sx={panelSx}>
+              <CardContent>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
+                  <DollarSign size={20} color="#38bdf8" />
+                  <Typography sx={{ color: '#f8fafc', fontWeight: 800 }}>Portfolio Health</Typography>
+                </Box>
+                <Box sx={{ display: 'grid', gap: 1.25 }}>
+                  <Box sx={tileSx}>
+                    <Typography variant="body2" sx={{ color: '#94a3b8' }}>Total Value</Typography>
+                    <Typography sx={{ color: '#f8fafc', fontSize: 26, fontWeight: 800 }}>{health ? money(health.total_value) : '-'}</Typography>
+                  </Box>
+                  <Box sx={tileSx}>
+                    <Typography variant="body2" sx={{ color: '#94a3b8' }}>Warnings</Typography>
+                    <Typography sx={{ color: health?.warnings?.length ? '#f59e0b' : '#22c55e', fontWeight: 800 }}>{health?.warnings?.length ?? 0}</Typography>
+                  </Box>
+                </Box>
+              </CardContent>
+            </Card>
+          </Box>
 
-      <div className="rounded-3xl border border-slate-200 bg-white shadow-sm">
-        <div className="border-b border-slate-200 px-6 py-5">
-          <div className="flex items-center gap-2">
-            <Newspaper className="h-5 w-5 text-slate-600" />
-            <h3 className="text-lg font-semibold text-slate-950">Economic News</h3>
-          </div>
-          <p className="mt-1 text-sm text-slate-500">Canada and US economic headlines for daily/weekly notes.</p>
-        </div>
-        <div className="grid grid-cols-1 gap-4 p-6 md:grid-cols-2">
-          {(analysis?.news || []).map((item) => (
-            <a key={`${item.source}-${item.title}`} href={item.link} target="_blank" rel="noreferrer" className="rounded-2xl border border-slate-200 bg-slate-50 p-4 transition hover:border-slate-300 hover:bg-white">
-              <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">{item.source}</p>
-              <p className="mt-2 text-sm font-semibold leading-6 text-slate-900">{item.title}</p>
-              <p className="mt-2 text-xs text-slate-500">{item.publishedAt}</p>
-            </a>
-          ))}
-          {!loading && !analysis?.news?.length && <div className="text-sm text-slate-500">No news feed items returned.</div>}
-        </div>
-      </div>
-    </div>
+          <Card sx={panelSx}>
+            <CardContent>
+              <Typography sx={{ color: '#f8fafc', fontWeight: 800, mb: 2 }}>Latest Macro Signals</Typography>
+              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(3, minmax(0, 1fr))' }, gap: 1.5 }}>
+                {compactSignals.map((signal) => (
+                  <Box key={signal.id} sx={tileSx}>
+                    <Typography sx={{ color: '#f8fafc', fontWeight: 800 }}>{formatFactor(signal.signal_type)}</Typography>
+                    <Typography sx={{ color: '#cbd5e1', fontSize: 24, fontWeight: 800, mt: 1 }}>{probabilityPct(signal.probability)}</Typography>
+                    <Typography variant="body2" sx={{ color: '#94a3b8', textTransform: 'capitalize' }}>{signal.trend} · {signal.source}</Typography>
+                  </Box>
+                ))}
+                {!compactSignals.length && <Typography variant="body2" sx={{ color: '#94a3b8' }}>No macro signals returned.</Typography>}
+              </Box>
+            </CardContent>
+          </Card>
+        </>
+      )}
+    </Box>
   );
 }
