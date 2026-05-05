@@ -24,8 +24,18 @@ import {
   saveSpendingTransaction,
   getSpendingTransactions,
   getSpendingAnalysis,
+  getSpendingCategoryDetail,
+  reclassifySpendingTransaction,
   clearSpendingTransactions,
   getPortfolioHoldings,
+  getMacroSignals,
+  upsertMacroSignal,
+  upsertBfiScore,
+  getBfiScore,
+  getDividendWindows,
+  upsertDividendWindow,
+  getTargetAllocations,
+  upsertTargetAllocation,
   getWealthsimpleSummary,
   saveWealthsimpleSnapshot,
   saveWealthsimpleSyncError,
@@ -34,6 +44,11 @@ import { fetchDividendFromYahoo, fetchDividendsForTickers } from './src/yahoo-fi
 import { createTradeCalendarEvent, deleteTradeCalendarEvent } from './src/google-calendar';
 import { startFileWatcher, stopFileWatcher, getWatcherStatus, manualScanFolder } from './src/file-watcher';
 import { categorizeTransaction, extractMerchant, isExpense, invalidateCache as invalidateCategorizerCache } from './src/spending-categorizer';
+import { calculateBfiForTicker, calculateBfiScores, bfiScoreToRow } from './src/engine/bfi-calculator';
+import { defaultMacroSignals, MACRO_FACTORS, MATRIX_TICKERS } from './src/engine/macro-matrix';
+import { buildDividendWindow, dividendWindowToRow } from './src/engine/dividend-window';
+import { analyzePortfolioHealth, buildRebalancePlan } from './src/engine/portfolio-health';
+import type { MacroFactor, MacroSignal, TargetAllocation } from './src/engine/types';
 const envSearchDirs = [
   process.env.APP_ENV_DIR,
   process.env.PORTABLE_EXECUTABLE_DIR,
@@ -471,6 +486,82 @@ const macroSignals = () => {
     fetchPolymarketSignal('Geopolitical', 'Russia Ukraine ceasefire 2026'),
     fetchPolymarketSignal('Bitcoin', 'What price will Bitcoin hit in 2026'),
   ]), (signals) => signals.some((signal) => typeof signal.probability === 'number'));
+};
+
+const parseMacroSignalRow = (row: ReturnType<typeof getMacroSignals>[number]): MacroSignal => {
+  const parsedData = parseJsonField(row.data || '{}');
+  return {
+    id: row.id,
+    signal_type: row.signal_type as MacroFactor,
+    probability: Number(row.probability || 0),
+    trend: row.trend === 'up' || row.trend === 'down' ? row.trend : 'flat',
+    source: row.source,
+    data: typeof parsedData === 'object' && parsedData !== null ? parsedData as Record<string, unknown> : { value: parsedData },
+    created_at: row.created_at,
+  };
+};
+
+const getPhase1MacroSignals = (): MacroSignal[] => {
+  const latestByFactor = new Map<MacroFactor, MacroSignal>();
+  for (const row of getMacroSignals()) {
+    const factor = row.signal_type as MacroFactor;
+    if (!MACRO_FACTORS.includes(factor) || latestByFactor.has(factor)) continue;
+    latestByFactor.set(factor, parseMacroSignalRow(row));
+  }
+
+  return defaultMacroSignals().map((signal) => latestByFactor.get(signal.signal_type) || signal);
+};
+
+const syncPhase1MacroSignals = async () => {
+  const marketQueries: Partial<Record<MacroFactor, { label: string; query: string }>> = {
+    oil_above_85: { label: 'Oil shock', query: 'oil 2026 wti' },
+    interest_rate_cut: { label: 'Fed rates', query: 'Fed rate cuts 2026' },
+    recession_next_quarter: { label: 'Recession', query: 'US recession Canada recession' },
+    geopolitical_crisis: { label: 'Geopolitical', query: 'Russia Ukraine ceasefire 2026' },
+    btc_above_100k: { label: 'Bitcoin', query: 'What price will Bitcoin hit in 2026' },
+  };
+
+  const now = Date.now();
+  const synced: MacroSignal[] = [];
+  for (const factor of MACRO_FACTORS) {
+    const query = marketQueries[factor];
+    let probability = 0.5;
+    let trend: MacroSignal['trend'] = 'flat';
+    let source = 'manual-default';
+    let data: Record<string, unknown> = {};
+
+    if (query) {
+      try {
+        const signal = await fetchPolymarketSignal(query.label, query.query);
+        if (typeof signal.probability === 'number') probability = Math.max(0, Math.min(1, signal.probability / 100));
+        trend = signal.trend === 'up' || signal.trend === 'down' ? signal.trend : 'flat';
+        source = 'polymarket';
+        data = signal as unknown as Record<string, unknown>;
+      } catch (error) {
+        data = { error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+
+    const macroSignal: MacroSignal = {
+      id: factor,
+      signal_type: factor,
+      probability,
+      trend,
+      source,
+      data,
+      created_at: now,
+    };
+    upsertMacroSignal({
+      id: macroSignal.id,
+      signal_type: macroSignal.signal_type,
+      probability: macroSignal.probability,
+      trend: macroSignal.trend,
+      source: macroSignal.source,
+      data: JSON.stringify(macroSignal.data),
+    });
+    synced.push(macroSignal);
+  }
+  return synced;
 };
 
 const portfolioAnalysisHoldings = () => {
@@ -1242,6 +1333,183 @@ app.get('/api/butterfly-analysis', async (req, res) => {
   }
 });
 
+app.get('/api/bfi/scores', (req, res) => {
+  try {
+    const holdings = getPortfolioHoldings();
+    const holdingTickers = holdings.map((holding) => holding.ticker.toUpperCase());
+    const tickers = Array.from(new Set([...MATRIX_TICKERS, ...holdingTickers]));
+    const scores = calculateBfiScores(getPhase1MacroSignals(), tickers);
+    for (const score of scores) {
+      upsertBfiScore(bfiScoreToRow(score));
+    }
+    res.json({ generatedAt: new Date().toISOString(), scores });
+  } catch (error) {
+    console.error('BFI scores error:', error);
+    res.status(500).json({ error: 'Failed to calculate BFI scores.' });
+  }
+});
+
+app.get('/api/bfi/etf/:ticker', (req, res) => {
+  try {
+    const ticker = req.params.ticker.toUpperCase().replace(/-/g, '.');
+    const score = calculateBfiForTicker(ticker, getPhase1MacroSignals());
+    upsertBfiScore(bfiScoreToRow(score));
+    res.json({ score, stored: getBfiScore(ticker) });
+  } catch (error) {
+    console.error('BFI ETF error:', error);
+    res.status(500).json({ error: 'Failed to calculate ETF BFI score.' });
+  }
+});
+
+app.get('/api/macro/signals', (req, res) => {
+  try {
+    res.json({ generatedAt: new Date().toISOString(), signals: getPhase1MacroSignals() });
+  } catch (error) {
+    console.error('Macro signals v2 error:', error);
+    res.status(500).json({ error: 'Failed to fetch macro signals.' });
+  }
+});
+
+app.post('/api/macro/sync', async (req, res) => {
+  try {
+    const signals = await syncPhase1MacroSignals();
+    const scores = calculateBfiScores(signals);
+    for (const score of scores) {
+      upsertBfiScore(bfiScoreToRow(score));
+    }
+    res.json({ success: true, synced: signals.length, signals, scores });
+  } catch (error) {
+    console.error('Macro sync error:', error);
+    res.status(500).json({ error: 'Failed to sync macro signals.' });
+  }
+});
+
+app.get('/api/dividend/windows', (req, res) => {
+  try {
+    const holdings = getPortfolioHoldings();
+    const events = getAllDividendEvents();
+    const windows = events.map((event) => {
+      const shares = holdingQuantity(holdings, event.ticker);
+      const window = buildDividendWindow(event, shares);
+      upsertDividendWindow(dividendWindowToRow(window));
+      return window;
+    });
+    res.json({ generatedAt: new Date().toISOString(), windows, stored: getDividendWindows() });
+  } catch (error) {
+    console.error('Dividend windows error:', error);
+    res.status(500).json({ error: 'Failed to calculate dividend windows.' });
+  }
+});
+
+app.get('/api/portfolio/health', (req, res) => {
+  try {
+    res.json(analyzePortfolioHealth(getPortfolioHoldings()));
+  } catch (error) {
+    console.error('Portfolio health error:', error);
+    res.status(500).json({ error: 'Failed to analyze portfolio health.' });
+  }
+});
+
+app.get('/api/portfolio/layers', (req, res) => {
+  try {
+    const health = analyzePortfolioHealth(getPortfolioHoldings());
+    res.json({ asOf: health.as_of, totalValue: health.total_value, layers: health.layers });
+  } catch (error) {
+    console.error('Portfolio layers error:', error);
+    res.status(500).json({ error: 'Failed to analyze portfolio layers.' });
+  }
+});
+
+app.get('/api/spending/:category/detail', (req, res) => {
+  try {
+    const category = decodeURIComponent(req.params.category);
+    const month = (req.query.month as string) || undefined;
+    res.json(getSpendingCategoryDetail(category, month));
+  } catch (error) {
+    console.error('Spending category detail error:', error);
+    res.status(500).json({ error: 'Failed to fetch spending category detail.' });
+  }
+});
+
+app.post('/api/spending/reclassify', (req, res) => {
+  try {
+    const { id, category, transferFlag } = req.body ?? {};
+    if (!id || !category) {
+      return res.status(400).json({ error: 'id and category are required.' });
+    }
+    const result = reclassifySpendingTransaction(String(id), String(category), transferFlag === undefined ? undefined : Number(transferFlag) ? 1 : 0);
+    res.json({ success: result.changes > 0, changes: result.changes });
+  } catch (error) {
+    console.error('Spending reclassify error:', error);
+    res.status(500).json({ error: 'Failed to reclassify spending transaction.' });
+  }
+});
+
+const allocationTargets = (): TargetAllocation[] => {
+  const stored = getTargetAllocations();
+  if (stored.length) return stored;
+
+  return getPortfolioHoldings()
+    .filter((holding) => typeof holding.allocation_target === 'number')
+    .map((holding) => ({
+      ticker: holding.ticker.toUpperCase(),
+      target_pct: Number(holding.allocation_target),
+      min_pct: Math.max(0, Number(holding.allocation_target) - 5),
+      max_pct: Number(holding.allocation_target) + 5,
+      rebalance_threshold: 5,
+      strategy: 'seeded from portfolio target',
+    }));
+};
+
+app.get('/api/allocation/targets', (req, res) => {
+  try {
+    res.json({ targets: allocationTargets() });
+  } catch (error) {
+    console.error('Allocation targets error:', error);
+    res.status(500).json({ error: 'Failed to fetch allocation targets.' });
+  }
+});
+
+app.post('/api/allocation/targets', (req, res) => {
+  try {
+    const targets = Array.isArray(req.body?.targets) ? req.body.targets : [req.body];
+    const saved: TargetAllocation[] = [];
+    for (const raw of targets) {
+      if (!raw?.ticker || !Number.isFinite(Number(raw.target_pct))) continue;
+      const target: TargetAllocation = {
+        ticker: String(raw.ticker).toUpperCase(),
+        target_pct: Number(raw.target_pct),
+        min_pct: raw.min_pct === undefined || raw.min_pct === null ? null : Number(raw.min_pct),
+        max_pct: raw.max_pct === undefined || raw.max_pct === null ? null : Number(raw.max_pct),
+        rebalance_threshold: Number(raw.rebalance_threshold ?? 5),
+        strategy: raw.strategy ? String(raw.strategy) : null,
+      };
+      upsertTargetAllocation(target);
+      saved.push(target);
+    }
+    res.json({ success: true, saved, targets: allocationTargets() });
+  } catch (error) {
+    console.error('Save allocation targets error:', error);
+    res.status(500).json({ error: 'Failed to save allocation targets.' });
+  }
+});
+
+app.get('/api/allocation/rebalance', (req, res) => {
+  try {
+    const holdings = getPortfolioHoldings();
+    const targets = allocationTargets();
+    res.json({
+      generatedAt: new Date().toISOString(),
+      totalMarketValue: holdings.reduce((sum, holding) => sum + Number(holding.market_value || 0), 0),
+      targets,
+      rebalance: buildRebalancePlan(holdings, targets),
+    });
+  } catch (error) {
+    console.error('Allocation rebalance error:', error);
+    res.status(500).json({ error: 'Failed to build rebalance plan.' });
+  }
+});
+
 // ===== 交易计划相关 API =====
 
 app.post('/api/trade-schedules', async (req, res) => {
@@ -1405,6 +1673,7 @@ app.post('/api/spending/load', async (req, res) => {
             amount: number; currency: string;
             category: string | null; merchant: string | null;
             raw_data: string | null; source_file: string | null;
+            transfer_flag: number;
           }> = [];
 
           for (let i = 1; i < rows.length; i++) {
@@ -1436,6 +1705,7 @@ app.post('/api/spending/load', async (req, res) => {
                 merchant: result.merchant || description,
                 raw_data: JSON.stringify(row),
                 source_file: file,
+                transfer_flag: result.transferFlag,
               };
             } else if (accountTypeVal === 'chequing') {
               const amount = parseFloat(row['amount'] || '0');
@@ -1460,6 +1730,7 @@ app.post('/api/spending/load', async (req, res) => {
                 merchant: result.merchant || description,
                 raw_data: JSON.stringify(row),
                 source_file: file,
+                transfer_flag: result.transferFlag,
               };
             }
 

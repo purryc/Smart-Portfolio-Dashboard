@@ -5,7 +5,20 @@ import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
 const getDbPath = () => {
+  if (process.env.DIVIDEND_DB_PATH) {
+    const explicitDir = path.dirname(process.env.DIVIDEND_DB_PATH);
+    if (!fs.existsSync(explicitDir)) {
+      fs.mkdirSync(explicitDir, { recursive: true });
+    }
+    return process.env.DIVIDEND_DB_PATH;
+  }
+
   const appDataPath = process.env.APP_DATA_DIR || path.join(os.homedir(), '.dividend-dashboard');
+  const wslWindowsDbPath = '/mnt/c/Users/User/AppData/Roaming/dividend-dashboard/dividend.db';
+  if (!process.env.APP_DATA_DIR && fs.existsSync(wslWindowsDbPath)) {
+    return wslWindowsDbPath;
+  }
+
   if (!fs.existsSync(appDataPath)) {
     fs.mkdirSync(appDataPath, { recursive: true });
   }
@@ -269,6 +282,59 @@ export function initializeDb() {
       source_file TEXT,
       created_at INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS macro_signals (
+      id TEXT PRIMARY KEY,
+      signal_type TEXT NOT NULL,
+      probability REAL NOT NULL,
+      trend TEXT,
+      source TEXT NOT NULL,
+      data JSON,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bfi_scores (
+      id TEXT PRIMARY KEY,
+      ticker TEXT NOT NULL UNIQUE,
+      overall_score REAL NOT NULL,
+      breakdown JSON NOT NULL,
+      technical_score REAL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS dividend_windows (
+      id TEXT PRIMARY KEY,
+      ticker TEXT NOT NULL,
+      ex_div_date TEXT NOT NULL,
+      record_date TEXT,
+      payment_date TEXT,
+      estimated_amount REAL,
+      buy_window_open TEXT NOT NULL,
+      buy_window_close TEXT NOT NULL,
+      dividend_drop REAL,
+      status TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cash_pool (
+      id TEXT PRIMARY KEY,
+      source TEXT NOT NULL,
+      amount REAL NOT NULL,
+      currency TEXT DEFAULT 'CAD',
+      allocated INT DEFAULT 0,
+      allocated_to TEXT,
+      allocated_at INT,
+      created_at INT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS target_allocations (
+      ticker TEXT PRIMARY KEY,
+      target_pct REAL NOT NULL,
+      min_pct REAL,
+      max_pct REAL,
+      rebalance_threshold REAL DEFAULT 5,
+      strategy TEXT
+    );
   `);
 
   migrateDividendEvents(db);
@@ -283,6 +349,7 @@ export function initializeDb() {
   ensureColumn(db, 'wealthsimple_activities', 'owner', "TEXT DEFAULT 'me'");
   ensureColumn(db, 'wealthsimple_dividends', 'owner', "TEXT DEFAULT 'me'");
   ensureColumn(db, 'wealthsimple_net_worth', 'owner', "TEXT DEFAULT 'me'");
+  ensureColumn(db, 'spending_transactions', 'transfer_flag', 'INTEGER DEFAULT 0');
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_dividend_ticker ON dividend_events(ticker);
@@ -298,6 +365,11 @@ export function initializeDb() {
     CREATE INDEX IF NOT EXISTS idx_spending_date ON spending_transactions(transaction_date);
     CREATE INDEX IF NOT EXISTS idx_spending_category ON spending_transactions(category);
     CREATE INDEX IF NOT EXISTS idx_spending_account ON spending_transactions(account_type);
+    CREATE INDEX IF NOT EXISTS idx_spending_transfer ON spending_transactions(transfer_flag);
+    CREATE INDEX IF NOT EXISTS idx_macro_signal_type ON macro_signals(signal_type);
+    CREATE INDEX IF NOT EXISTS idx_bfi_updated_at ON bfi_scores(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_dividend_windows_ticker ON dividend_windows(ticker);
+    CREATE INDEX IF NOT EXISTS idx_dividend_windows_ex_date ON dividend_windows(ex_div_date);
   `);
 
   seedDefaultCategories();
@@ -342,11 +414,15 @@ export interface TradeSchedule {
 
 export interface PortfolioHolding {
   id: string;
+  holding_key?: string;
   ticker: string;
+  security_id?: string | null;
   shares: number;
   cost_basis: number | null;
   market_value: number | null;
   currency: string;
+  owner?: string;
+  account_id?: string | null;
   account_name: string | null;
   allocation_target: number | null;
   source: string;
@@ -823,6 +899,7 @@ export interface SpendingTransaction {
   merchant: string | null;
   raw_data: string | null;
   source_file: string | null;
+  transfer_flag: number;
   created_at: number;
 }
 
@@ -902,12 +979,152 @@ export function deleteSpendingCategory(id: string) {
   return getDb().prepare('DELETE FROM spending_categories WHERE id = ?').run(id);
 }
 
+export interface MacroSignalRow {
+  id: string;
+  signal_type: string;
+  probability: number;
+  trend: string | null;
+  source: string;
+  data: string | null;
+  created_at: number;
+}
+
+export interface BfiScoreRow {
+  id: string;
+  ticker: string;
+  overall_score: number;
+  breakdown: string;
+  technical_score: number | null;
+  updated_at: number;
+}
+
+export interface DividendWindowRow {
+  id: string;
+  ticker: string;
+  ex_div_date: string;
+  record_date: string | null;
+  payment_date: string | null;
+  estimated_amount: number | null;
+  buy_window_open: string;
+  buy_window_close: string;
+  dividend_drop: number | null;
+  status: string;
+  created_at: number;
+}
+
+export interface TargetAllocationRow {
+  ticker: string;
+  target_pct: number;
+  min_pct: number | null;
+  max_pct: number | null;
+  rebalance_threshold: number;
+  strategy: string | null;
+}
+
+export function upsertMacroSignal(signal: Omit<MacroSignalRow, 'created_at'>) {
+  const now = Date.now();
+  return getDb().prepare(`
+    INSERT INTO macro_signals (id, signal_type, probability, trend, source, data, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      signal_type = excluded.signal_type,
+      probability = excluded.probability,
+      trend = excluded.trend,
+      source = excluded.source,
+      data = excluded.data,
+      created_at = excluded.created_at
+  `).run(signal.id, signal.signal_type, signal.probability, signal.trend, signal.source, signal.data, now);
+}
+
+export function getMacroSignals(): MacroSignalRow[] {
+  return getDb().prepare('SELECT * FROM macro_signals ORDER BY created_at DESC, signal_type ASC').all() as MacroSignalRow[];
+}
+
+export function upsertBfiScore(score: Omit<BfiScoreRow, 'updated_at'>) {
+  return getDb().prepare(`
+    INSERT INTO bfi_scores (id, ticker, overall_score, breakdown, technical_score, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(ticker) DO UPDATE SET
+      overall_score = excluded.overall_score,
+      breakdown = excluded.breakdown,
+      technical_score = excluded.technical_score,
+      updated_at = excluded.updated_at
+  `).run(score.id, score.ticker.toUpperCase(), score.overall_score, score.breakdown, score.technical_score, Date.now());
+}
+
+export function getBfiScores(): BfiScoreRow[] {
+  return getDb().prepare('SELECT * FROM bfi_scores ORDER BY overall_score DESC, ticker ASC').all() as BfiScoreRow[];
+}
+
+export function getBfiScore(ticker: string): BfiScoreRow | null {
+  return getDb().prepare('SELECT * FROM bfi_scores WHERE ticker = ?').get(ticker.toUpperCase()) as BfiScoreRow | null;
+}
+
+export function upsertDividendWindow(window: Omit<DividendWindowRow, 'created_at'>) {
+  return getDb().prepare(`
+    INSERT INTO dividend_windows (
+      id, ticker, ex_div_date, record_date, payment_date, estimated_amount, buy_window_open, buy_window_close, dividend_drop, status, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      ticker = excluded.ticker,
+      ex_div_date = excluded.ex_div_date,
+      record_date = excluded.record_date,
+      payment_date = excluded.payment_date,
+      estimated_amount = excluded.estimated_amount,
+      buy_window_open = excluded.buy_window_open,
+      buy_window_close = excluded.buy_window_close,
+      dividend_drop = excluded.dividend_drop,
+      status = excluded.status
+  `).run(
+    window.id,
+    window.ticker.toUpperCase(),
+    window.ex_div_date,
+    window.record_date,
+    window.payment_date,
+    window.estimated_amount,
+    window.buy_window_open,
+    window.buy_window_close,
+    window.dividend_drop,
+    window.status,
+    Date.now(),
+  );
+}
+
+export function getDividendWindows(): DividendWindowRow[] {
+  return getDb().prepare('SELECT * FROM dividend_windows ORDER BY ex_div_date ASC, ticker ASC').all() as DividendWindowRow[];
+}
+
+export function getTargetAllocations(): TargetAllocationRow[] {
+  return getDb().prepare('SELECT * FROM target_allocations ORDER BY ticker ASC').all() as TargetAllocationRow[];
+}
+
+export function upsertTargetAllocation(target: TargetAllocationRow) {
+  return getDb().prepare(`
+    INSERT INTO target_allocations (ticker, target_pct, min_pct, max_pct, rebalance_threshold, strategy)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(ticker) DO UPDATE SET
+      target_pct = excluded.target_pct,
+      min_pct = excluded.min_pct,
+      max_pct = excluded.max_pct,
+      rebalance_threshold = excluded.rebalance_threshold,
+      strategy = excluded.strategy
+  `).run(
+    target.ticker.toUpperCase(),
+    target.target_pct,
+    target.min_pct,
+    target.max_pct,
+    target.rebalance_threshold,
+    target.strategy,
+  );
+}
+
 export function saveSpendingTransaction(tx: Omit<SpendingTransaction, 'created_at'>) {
   const now = Date.now();
   return getDb().prepare(`
-    INSERT INTO spending_transactions (id, account_type, transaction_date, post_date, type, description, amount, currency, category, merchant, raw_data, source_file, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(tx.id, tx.account_type, tx.transaction_date, tx.post_date, tx.type, tx.description, tx.amount, tx.currency, tx.category, tx.merchant, tx.raw_data, tx.source_file, now);
+    INSERT INTO spending_transactions (id, account_type, transaction_date, post_date, type, description, amount, currency, category, merchant, raw_data, source_file, transfer_flag, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(tx.id, tx.account_type, tx.transaction_date, tx.post_date, tx.type, tx.description, tx.amount, tx.currency, tx.category, tx.merchant, tx.raw_data, tx.source_file, tx.transfer_flag || 0, now);
 }
 
 export function getSpendingTransactions(filter: { month?: string; account_type?: string; category?: string; page?: number; limit?: number } = {}): { transactions: SpendingTransaction[]; total: number } {
@@ -939,6 +1156,33 @@ export function getSpendingTransactions(filter: { month?: string; account_type?:
   return { transactions, total };
 }
 
+export function getSpendingCategoryDetail(category: string, month?: string): { category: string; transactions: SpendingTransaction[]; total: number; transferTotal: number } {
+  const conditions = ['category = ?'];
+  const params: unknown[] = [category];
+  if (month) {
+    conditions.push('transaction_date LIKE ?');
+    params.push(`${month}%`);
+  }
+  const where = `WHERE ${conditions.join(' AND ')}`;
+  const rows = getDb()
+    .prepare(`SELECT * FROM spending_transactions ${where} ORDER BY transaction_date DESC, amount DESC`)
+    .all(...params) as SpendingTransaction[];
+  return {
+    category,
+    transactions: rows,
+    total: rows.filter((row) => !row.transfer_flag).reduce((sum, row) => sum + Math.abs(row.amount), 0),
+    transferTotal: rows.filter((row) => row.transfer_flag).reduce((sum, row) => sum + Math.abs(row.amount), 0),
+  };
+}
+
+export function reclassifySpendingTransaction(id: string, category: string, transferFlag?: number) {
+  return getDb().prepare(`
+    UPDATE spending_transactions
+    SET category = ?, transfer_flag = COALESCE(?, transfer_flag)
+    WHERE id = ?
+  `).run(category, transferFlag ?? null, id);
+}
+
 const monthKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 
 export function getSpendingAnalysis(month?: string): {
@@ -958,7 +1202,7 @@ export function getSpendingAnalysis(month?: string): {
   const lastYearMonth = monthKey(new Date(year - 1, oneBasedMonth - 1, 1));
 
   const monthTotal = (ym: string) => (database.prepare(
-    'SELECT COALESCE(SUM(ABS(amount)), 0) as total FROM spending_transactions WHERE transaction_date LIKE ?',
+    'SELECT COALESCE(SUM(ABS(amount)), 0) as total FROM spending_transactions WHERE transaction_date LIKE ? AND COALESCE(transfer_flag, 0) = 0',
   ).get(`${ym}%`) as { total: number }).total;
 
   const currentTotal = monthTotal(targetMonth);
@@ -976,7 +1220,7 @@ export function getSpendingAnalysis(month?: string): {
       COALESCE(sc.is_essential, CASE WHEN sc.expense_kind = 'fixed' THEN 1 ELSE 0 END) as isEssential
     FROM spending_transactions st
     LEFT JOIN spending_categories sc ON st.category = sc.category_name
-    WHERE st.transaction_date LIKE ?
+    WHERE st.transaction_date LIKE ? AND COALESCE(st.transfer_flag, 0) = 0
     GROUP BY COALESCE(st.category, '其他')
     ORDER BY amount DESC
   `).all(`${targetMonth}%`) as Array<{ category: string; emoji: string; amount: number; count: number; budget: number | null; expenseKind: 'fixed' | 'discretionary'; isEssential: number }>;
@@ -1004,7 +1248,7 @@ export function getSpendingAnalysis(month?: string): {
   const topMerchants = database.prepare(`
     SELECT merchant, SUM(ABS(amount)) as amount, COUNT(*) as count, category
     FROM spending_transactions
-    WHERE merchant IS NOT NULL AND transaction_date LIKE ?
+    WHERE merchant IS NOT NULL AND transaction_date LIKE ? AND COALESCE(transfer_flag, 0) = 0
     GROUP BY merchant
     ORDER BY amount DESC
     LIMIT 20
@@ -1014,7 +1258,7 @@ export function getSpendingAnalysis(month?: string): {
     SELECT COALESCE(sc.expense_kind, 'discretionary') as expenseKind, SUM(ABS(st.amount)) as amount
     FROM spending_transactions st
     LEFT JOIN spending_categories sc ON st.category = sc.category_name
-    WHERE st.transaction_date LIKE ?
+    WHERE st.transaction_date LIKE ? AND COALESCE(st.transfer_flag, 0) = 0
     GROUP BY COALESCE(sc.expense_kind, 'discretionary')
   `).all(`${targetMonth}%`) as Array<{ expenseKind: 'fixed' | 'discretionary'; amount: number }>;
 
@@ -1032,6 +1276,7 @@ export function getSpendingAnalysis(month?: string): {
     FROM spending_transactions
     WHERE merchant IS NOT NULL
       AND transaction_date LIKE ?
+      AND COALESCE(transfer_flag, 0) = 0
       AND (
         UPPER(COALESCE(category, '')) IN ('餐饮', '娱乐', '订阅', '购物')
         OR UPPER(merchant) LIKE '%COFFEE%'

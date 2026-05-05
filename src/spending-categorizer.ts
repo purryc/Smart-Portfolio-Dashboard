@@ -11,6 +11,19 @@ interface CategoryRule {
 
 let cachedRules: CategoryRule[] | null = null;
 
+const TRANSFER_KEYWORDS = [
+  'wealthsimple',
+  'ws',
+  'transfer',
+  'tangerine',
+  'savings transfer',
+  'investment',
+  'funds transfer',
+  'internal transfer',
+  'to savings',
+  'to investing',
+];
+
 function getRules(): CategoryRule[] {
   if (cachedRules) return cachedRules;
 
@@ -79,16 +92,20 @@ export function extractMerchant(description: string, type: string): string | nul
 export function categorizeTransaction(
   description: string,
   merchant?: string | null
-): { category: string; merchant: string | null } {
+): { category: string; merchant: string | null; transferFlag: number } {
   const extracted = merchant || extractMerchant(description, '');
   const text = (extracted || description).toUpperCase();
+
+  if (isTransferTransaction(description, extracted)) {
+    return { category: '转账', merchant: extracted, transferFlag: 1 };
+  }
 
   const rules = getRules();
 
   for (const rule of rules) {
     for (const keyword of rule.keywords) {
       if (text.includes(keyword.toUpperCase())) {
-        return { category: rule.name, merchant: extracted };
+        return { category: rule.name, merchant: extracted, transferFlag: 0 };
       }
     }
   }
@@ -96,10 +113,22 @@ export function categorizeTransaction(
   // Chequing 特殊规则
   const descUpper = description.toUpperCase();
   if (descUpper.includes('VISA') || descUpper.includes('CREDIT CARD') || descUpper.includes('PAYMENT') || descUpper.includes('INTEREST')) {
-    return { category: '其他', merchant: extracted };
+    return { category: '其他', merchant: extracted, transferFlag: 0 };
   }
 
-  return { category: '其他', merchant: extracted };
+  return { category: '其他', merchant: extracted, transferFlag: 0 };
+}
+
+export function isTransferTransaction(description: string, merchant?: string | null): boolean {
+  const text = `${description || ''} ${merchant || ''}`.toLowerCase();
+  if (!text.trim()) return false;
+
+  return TRANSFER_KEYWORDS.some((keyword) => {
+    if (keyword === 'ws') {
+      return /\bws\b/.test(text);
+    }
+    return text.includes(keyword);
+  });
 }
 
 /**
