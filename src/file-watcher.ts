@@ -171,7 +171,7 @@ const importTransactions = (db: any, transactions: any[], sourceFile: string): n
   try {
     const insertStmt = db.prepare(`
       INSERT OR IGNORE INTO dividends (
-        date, transaction, description, amount, balance, currency, ticker, account, source_file, created_at
+        date, "transaction", description, amount, balance, currency, ticker, account, source_file, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 

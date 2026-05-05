@@ -10,3 +10,5 @@ electron-dist/
 release/
 .env*
 !.env.example
+.codex
+.dividend-dashboard/

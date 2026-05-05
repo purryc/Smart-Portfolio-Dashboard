@@ -2,6 +2,7 @@ const { app, BrowserWindow, dialog } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const http = require('http');
+const fs = require('fs');
 
 const SERVER_PORT = Number(process.env.PORT || 3000);
 const SERVER_URL = `http://localhost:${SERVER_PORT}`;
@@ -12,6 +13,16 @@ let serverProcess = null;
 let ownsServerProcess = false;
 let isQuitting = false;
 let packagedServerLoaded = false;
+
+function logStartupError(error) {
+  try {
+    const logPath = path.join(app.getPath('userData'), 'startup-error.log');
+    const message = error && error.stack ? error.stack : String(error);
+    fs.writeFileSync(logPath, `${new Date().toISOString()}\n${message}\n`, 'utf8');
+  } catch {
+    // Ignore logging failures; the dialog below is still the primary user signal.
+  }
+}
 
 function isServerReady() {
   return new Promise((resolve) => {
@@ -57,6 +68,8 @@ function startLocalServer() {
       ? (process.env.PORTABLE_EXECUTABLE_DIR || path.dirname(process.execPath))
       : appPath,
     APP_DIST_DIR: isPackaged ? path.join(appPath, 'dist') : path.join(appPath, 'dist'),
+    APP_DATA_DIR: app.getPath('userData'),
+    WEALTHSIMPLE_SESSION_FILE: path.join(app.getPath('userData'), 'wealthsimple-session.json'),
     ELECTRON_RUN: 'true',
   };
 
@@ -158,6 +171,7 @@ async function bootstrap() {
 
     createMainWindow();
   } catch (error) {
+    logStartupError(error);
     stopLocalServer();
     dialog.showErrorBox(
       'Dividend Dashboard',

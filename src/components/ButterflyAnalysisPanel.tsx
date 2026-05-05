@@ -60,7 +60,7 @@ export default function ButterflyAnalysisPanel() {
     setLoading(true);
     setError('');
     try {
-      const response = await fetch('/api/analysis/overview');
+      const response = await fetch(`/api/analysis/overview?refresh=${Date.now()}`);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Failed to fetch analysis.');
       setAnalysis(data);

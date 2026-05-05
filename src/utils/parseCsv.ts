@@ -1,8 +1,4 @@
 import Papa from 'papaparse';
-import * as pdfjs from 'pdfjs-dist';
-
-// Set up PDF.js worker
-pdfjs.GlobalWorkerOptions.workerSrc = `//cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjs.version}/pdf.worker.min.js`;
 
 export interface Transaction {
   date: string;
@@ -135,6 +131,7 @@ export const parseCsvFile = (csvContent: string): Transaction[] => {
 export const parsePdfFile = async (filePath: string): Promise<Transaction[]> => {
   try {
     const fs = require('fs');
+    const pdfjs = await import('pdfjs-dist');
     const fileData = fs.readFileSync(filePath);
     const pdf = await pdfjs.getDocument({ data: fileData }).promise;
     

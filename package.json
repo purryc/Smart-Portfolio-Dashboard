@@ -5,7 +5,7 @@
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
-    "build:server": "esbuild server.ts --platform=node --format=cjs --packages=external --outfile=build/server.cjs",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=cjs --packages=external --outfile=build/server.cjs",
     "desktop": "electron .",
     "dev": "tsx server.ts",
     "build": "vite build",
@@ -26,6 +26,15 @@
       "build/**/*",
       "electron/**/*",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "scripts",
+        "to": "scripts",
+        "filter": [
+          "**/*"
+        ]
+      }
     ],
     "win": {
       "signAndEditExecutable": false,

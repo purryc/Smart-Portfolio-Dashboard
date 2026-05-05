@@ -57,6 +57,56 @@ const migrateDividendEvents = (database: Database.Database) => {
   `);
 };
 
+const migratePortfolioHoldings = (database: Database.Database) => {
+  const sql = tableSql(database, 'portfolio_holdings');
+  if (!sql || /holding_key/i.test(sql)) {
+    return;
+  }
+
+  database.exec(`
+    ALTER TABLE portfolio_holdings RENAME TO portfolio_holdings_old;
+
+    CREATE TABLE portfolio_holdings (
+      id TEXT PRIMARY KEY,
+      holding_key TEXT NOT NULL UNIQUE,
+      ticker TEXT NOT NULL,
+      security_id TEXT,
+      shares REAL NOT NULL DEFAULT 0,
+      cost_basis REAL,
+      market_value REAL,
+      currency TEXT DEFAULT 'CAD',
+      owner TEXT DEFAULT 'me',
+      account_id TEXT,
+      account_name TEXT,
+      allocation_target REAL,
+      source TEXT DEFAULT 'manual',
+      updated_at INTEGER NOT NULL
+    );
+
+    INSERT INTO portfolio_holdings (
+      id, holding_key, ticker, security_id, shares, cost_basis, market_value, currency, owner, account_id, account_name, allocation_target, source, updated_at
+    )
+    SELECT
+      id,
+      COALESCE(account_name, 'manual') || ':' || ticker,
+      ticker,
+      NULL,
+      shares,
+      cost_basis,
+      market_value,
+      currency,
+      'me',
+      NULL,
+      account_name,
+      allocation_target,
+      source,
+      updated_at
+    FROM portfolio_holdings_old;
+
+    DROP TABLE portfolio_holdings_old;
+  `);
+};
+
 const ensureColumn = (database: Database.Database, table: string, column: string, definition: string) => {
   if (!hasColumn(database, table, column)) {
     database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
@@ -85,7 +135,7 @@ export function initializeDb() {
     CREATE TABLE IF NOT EXISTS dividends (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       date TEXT NOT NULL,
-      transaction TEXT NOT NULL,
+      "transaction" TEXT NOT NULL,
       description TEXT,
       amount REAL NOT NULL,
       balance REAL,
@@ -94,7 +144,7 @@ export function initializeDb() {
       account TEXT,
       source_file TEXT,
       created_at TEXT,
-      UNIQUE(date, transaction, description, amount, currency, ticker, account, source_file)
+      UNIQUE(date, "transaction", description, amount, currency, ticker, account, source_file)
     );
 
     CREATE TABLE IF NOT EXISTS trade_schedules (
@@ -113,11 +163,15 @@ export function initializeDb() {
 
     CREATE TABLE IF NOT EXISTS portfolio_holdings (
       id TEXT PRIMARY KEY,
-      ticker TEXT NOT NULL UNIQUE,
+      holding_key TEXT NOT NULL UNIQUE,
+      ticker TEXT NOT NULL,
+      security_id TEXT,
       shares REAL NOT NULL DEFAULT 0,
       cost_basis REAL,
       market_value REAL,
       currency TEXT DEFAULT 'CAD',
+      owner TEXT DEFAULT 'me',
+      account_id TEXT,
       account_name TEXT,
       allocation_target REAL,
       source TEXT DEFAULT 'manual',
@@ -127,6 +181,7 @@ export function initializeDb() {
     CREATE TABLE IF NOT EXISTS wealthsimple_accounts (
       id TEXT PRIMARY KEY,
       account_id TEXT NOT NULL UNIQUE,
+      owner TEXT DEFAULT 'me',
       name TEXT,
       number TEXT,
       account_type TEXT,
@@ -139,6 +194,7 @@ export function initializeDb() {
     CREATE TABLE IF NOT EXISTS wealthsimple_activities (
       id TEXT PRIMARY KEY,
       activity_id TEXT NOT NULL UNIQUE,
+      owner TEXT DEFAULT 'me',
       account_id TEXT,
       occurred_at TEXT,
       type TEXT,
@@ -154,6 +210,7 @@ export function initializeDb() {
     CREATE TABLE IF NOT EXISTS wealthsimple_dividends (
       id TEXT PRIMARY KEY,
       activity_id TEXT UNIQUE,
+      owner TEXT DEFAULT 'me',
       account_id TEXT,
       occurred_at TEXT,
       ticker TEXT,
@@ -167,6 +224,7 @@ export function initializeDb() {
     CREATE TABLE IF NOT EXISTS wealthsimple_net_worth (
       id TEXT PRIMARY KEY,
       account_id TEXT,
+      owner TEXT DEFAULT 'me',
       snapshot_date TEXT NOT NULL,
       net_liquidation_value REAL,
       net_deposits REAL,
@@ -214,8 +272,17 @@ export function initializeDb() {
   `);
 
   migrateDividendEvents(db);
+  migratePortfolioHoldings(db);
   ensureColumn(db, 'spending_categories', 'expense_kind', "TEXT DEFAULT 'discretionary' CHECK (expense_kind IN ('fixed', 'discretionary'))");
   ensureColumn(db, 'spending_categories', 'is_essential', 'INTEGER DEFAULT 0');
+  ensureColumn(db, 'portfolio_holdings', 'holding_key', "TEXT DEFAULT ''");
+  ensureColumn(db, 'portfolio_holdings', 'security_id', 'TEXT');
+  ensureColumn(db, 'portfolio_holdings', 'owner', "TEXT DEFAULT 'me'");
+  ensureColumn(db, 'portfolio_holdings', 'account_id', 'TEXT');
+  ensureColumn(db, 'wealthsimple_accounts', 'owner', "TEXT DEFAULT 'me'");
+  ensureColumn(db, 'wealthsimple_activities', 'owner', "TEXT DEFAULT 'me'");
+  ensureColumn(db, 'wealthsimple_dividends', 'owner', "TEXT DEFAULT 'me'");
+  ensureColumn(db, 'wealthsimple_net_worth', 'owner', "TEXT DEFAULT 'me'");
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_dividend_ticker ON dividend_events(ticker);
@@ -225,6 +292,7 @@ export function initializeDb() {
     CREATE INDEX IF NOT EXISTS idx_trade_planned_date ON trade_schedules(planned_date);
     CREATE INDEX IF NOT EXISTS idx_trade_status ON trade_schedules(status);
     CREATE INDEX IF NOT EXISTS idx_holdings_ticker ON portfolio_holdings(ticker);
+    CREATE INDEX IF NOT EXISTS idx_holdings_account ON portfolio_holdings(account_id);
     CREATE INDEX IF NOT EXISTS idx_ws_activities_symbol ON wealthsimple_activities(symbol);
     CREATE INDEX IF NOT EXISTS idx_ws_dividends_ticker ON wealthsimple_dividends(ticker);
     CREATE INDEX IF NOT EXISTS idx_spending_date ON spending_transactions(transaction_date);
@@ -367,37 +435,52 @@ export function deleteTradeSchedule(id: string) {
 
 export function upsertPortfolioHolding(holding: {
   ticker: string;
+  holding_key?: string;
+  security_id?: string | null;
   shares?: number;
   cost_basis?: number | null;
   market_value?: number | null;
   currency?: string;
+  owner?: string;
+  account_id?: string | null;
   account_name?: string | null;
   allocation_target?: number | null;
   source?: string;
 }) {
   const now = Date.now();
   const id = uuidv4();
+  const ticker = holding.ticker.toUpperCase();
+  const owner = holding.owner || 'me';
+  const holdingKey = holding.holding_key || `${owner}:${holding.account_id || holding.account_name || 'manual'}:${holding.security_id || ticker}`;
   return getDb().prepare(`
     INSERT INTO portfolio_holdings (
-      id, ticker, shares, cost_basis, market_value, currency, account_name, allocation_target, source, updated_at
+      id, holding_key, ticker, security_id, shares, cost_basis, market_value, currency, owner, account_id, account_name, allocation_target, source, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(ticker) DO UPDATE SET
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(holding_key) DO UPDATE SET
+      ticker = excluded.ticker,
+      security_id = excluded.security_id,
       shares = excluded.shares,
       cost_basis = excluded.cost_basis,
       market_value = excluded.market_value,
       currency = excluded.currency,
+      owner = excluded.owner,
+      account_id = excluded.account_id,
       account_name = excluded.account_name,
       allocation_target = COALESCE(portfolio_holdings.allocation_target, excluded.allocation_target),
       source = excluded.source,
       updated_at = excluded.updated_at
   `).run(
     id,
-    holding.ticker.toUpperCase(),
+    holdingKey,
+    ticker,
+    holding.security_id ?? null,
     holding.shares ?? 0,
     holding.cost_basis ?? null,
     holding.market_value ?? null,
     holding.currency || 'CAD',
+    owner,
+    holding.account_id ?? null,
     holding.account_name ?? null,
     holding.allocation_target ?? null,
     holding.source || 'manual',
@@ -406,7 +489,7 @@ export function upsertPortfolioHolding(holding: {
 }
 
 export function getPortfolioHoldings(): PortfolioHolding[] {
-  return getDb().prepare('SELECT * FROM portfolio_holdings ORDER BY market_value DESC, ticker ASC').all() as PortfolioHolding[];
+  return getDb().prepare('SELECT * FROM portfolio_holdings ORDER BY owner ASC, account_name ASC, ticker ASC').all() as PortfolioHolding[];
 }
 
 const seedDefaultPortfolioHoldings = () => {
@@ -420,17 +503,18 @@ const seedDefaultPortfolioHoldings = () => {
 
   const stmt = getDb().prepare(`
     INSERT OR IGNORE INTO portfolio_holdings (
-      id, ticker, shares, cost_basis, market_value, currency, account_name, allocation_target, source, updated_at
+      id, holding_key, ticker, security_id, shares, cost_basis, market_value, currency, owner, account_id, account_name, allocation_target, source, updated_at
     )
-    VALUES (?, ?, 0, NULL, NULL, ?, 'Target Portfolio', ?, 'seed', ?)
+    VALUES (?, ?, ?, NULL, 0, NULL, NULL, ?, 'me', NULL, 'Target Portfolio', ?, 'seed', ?)
   `);
 
   for (const item of defaults) {
-    stmt.run(uuidv4(), item.ticker, item.currency || 'CAD', item.allocation_target, Date.now());
+    stmt.run(uuidv4(), `seed:${item.ticker}`, item.ticker, item.currency || 'CAD', item.allocation_target, Date.now());
   }
 };
 
 type WealthsimpleSyncPayload = {
+  owner?: string;
   accounts?: any[];
   holdings?: any[];
   activities?: any[];
@@ -463,14 +547,35 @@ const firstText = (item: any, keys: string[]) => {
   return null;
 };
 
+const ownerValue = (value: unknown) => {
+  const normalized = String(value || 'me').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  return normalized || 'me';
+};
+
+const isDirectIndexingHolding = (holding: any) => /direct indexing/i.test(String(holding?.account_name || ''));
+
+const portfolioVisibleHoldings = (holdings: any[]) => holdings.filter((holding) => {
+  if (holding?.source !== 'wealthsimple') return false;
+  if (isDirectIndexingHolding(holding)) return false;
+  return true;
+}).map((holding) => {
+  const seed = holdings.find((item) => item?.source === 'seed' && String(item?.ticker || '').toUpperCase() === String(holding?.ticker || '').toUpperCase());
+  return {
+    ...holding,
+    allocation_target: holding.allocation_target ?? seed?.allocation_target ?? null,
+  };
+});
+
 export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
   const database = getDb();
   const syncedAt = Date.now();
+  const owner = ownerValue(payload.owner);
 
   const accountStmt = database.prepare(`
-    INSERT INTO wealthsimple_accounts (id, account_id, name, number, account_type, currency, net_liquidation_value, raw_data, synced_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO wealthsimple_accounts (id, account_id, owner, name, number, account_type, currency, net_liquidation_value, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(account_id) DO UPDATE SET
+      owner = excluded.owner,
       name = excluded.name,
       number = excluded.number,
       account_type = excluded.account_type,
@@ -481,22 +586,27 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
   `);
 
   const holdingStmt = database.prepare(`
-    INSERT INTO portfolio_holdings (id, ticker, shares, cost_basis, market_value, currency, account_name, allocation_target, source, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'wealthsimple', ?)
-    ON CONFLICT(ticker) DO UPDATE SET
+    INSERT INTO portfolio_holdings (id, holding_key, ticker, security_id, shares, cost_basis, market_value, currency, owner, account_id, account_name, allocation_target, source, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'wealthsimple', ?)
+    ON CONFLICT(holding_key) DO UPDATE SET
+      ticker = excluded.ticker,
+      security_id = excluded.security_id,
       shares = excluded.shares,
       cost_basis = excluded.cost_basis,
       market_value = excluded.market_value,
       currency = excluded.currency,
+      owner = excluded.owner,
+      account_id = excluded.account_id,
       account_name = excluded.account_name,
       source = excluded.source,
       updated_at = excluded.updated_at
   `);
 
   const activityStmt = database.prepare(`
-    INSERT INTO wealthsimple_activities (id, activity_id, account_id, occurred_at, type, subtype, description, amount, currency, symbol, raw_data, synced_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO wealthsimple_activities (id, activity_id, owner, account_id, occurred_at, type, subtype, description, amount, currency, symbol, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(activity_id) DO UPDATE SET
+      owner = excluded.owner,
       account_id = excluded.account_id,
       occurred_at = excluded.occurred_at,
       type = excluded.type,
@@ -510,9 +620,10 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
   `);
 
   const dividendStmt = database.prepare(`
-    INSERT INTO wealthsimple_dividends (id, activity_id, account_id, occurred_at, ticker, amount, currency, description, raw_data, synced_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO wealthsimple_dividends (id, activity_id, owner, account_id, occurred_at, ticker, amount, currency, description, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(activity_id) DO UPDATE SET
+      owner = excluded.owner,
       account_id = excluded.account_id,
       occurred_at = excluded.occurred_at,
       ticker = excluded.ticker,
@@ -524,9 +635,10 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
   `);
 
   const netWorthStmt = database.prepare(`
-    INSERT INTO wealthsimple_net_worth (id, account_id, snapshot_date, net_liquidation_value, net_deposits, currency, raw_data, synced_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO wealthsimple_net_worth (id, account_id, owner, snapshot_date, net_liquidation_value, net_deposits, currency, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(account_id, snapshot_date) DO UPDATE SET
+      owner = excluded.owner,
       net_liquidation_value = excluded.net_liquidation_value,
       net_deposits = excluded.net_deposits,
       currency = excluded.currency,
@@ -535,11 +647,14 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
   `);
 
   const transaction = database.transaction(() => {
+    database.prepare("DELETE FROM portfolio_holdings WHERE source = 'wealthsimple' AND owner = ?").run(owner);
+
     for (const account of payload.accounts || []) {
       const accountId = firstText(account, ['id', 'account_id', 'canonicalId']) || uuidv4();
       accountStmt.run(
         uuidv4(),
         accountId,
+        owner,
         firstText(account, ['description', 'name', 'label']),
         firstText(account, ['number']),
         firstText(account, ['unifiedAccountType', 'type', 'account_type']),
@@ -553,13 +668,21 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
     for (const holding of payload.holdings || []) {
       const ticker = firstText(holding, ['ticker', 'symbol', 'stockSymbol', 'securitySymbol']);
       if (!ticker) continue;
+      const accountId = firstText(holding, ['accountId', 'account_id']);
+      const securityId = firstText(holding, ['securityId', 'security_id']);
+      const rawHoldingKey = firstText(holding, ['holdingKey', 'holding_key']) || `${accountId || 'wealthsimple'}:${securityId || ticker}`;
+      const holdingKey = `${owner}:${rawHoldingKey}`;
       holdingStmt.run(
         uuidv4(),
+        holdingKey,
         ticker.toUpperCase(),
+        securityId,
         amountValue(holding?.shares) ?? amountValue(holding?.quantity) ?? 0,
         amountValue(holding?.costBasis) ?? amountValue(holding?.bookValue),
         amountValue(holding?.marketValue) ?? amountValue(holding?.currentValue),
         firstText(holding, ['currency']) || 'CAD',
+        owner,
+        accountId,
         firstText(holding, ['accountName', 'account_name', 'accountId']),
         syncedAt,
       );
@@ -567,11 +690,13 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
 
     for (const activity of payload.activities || []) {
       const activityId = firstText(activity, ['canonicalId', 'id', 'activity_id']) || uuidv4();
+      const ownerActivityId = `${owner}:${activityId}`;
       const symbol = firstText(activity, ['symbol', 'ticker', 'securitySymbol']);
       const type = firstText(activity, ['type']);
       activityStmt.run(
         uuidv4(),
-        activityId,
+        ownerActivityId,
+        owner,
         firstText(activity, ['accountId', 'account_id']),
         firstText(activity, ['occurredAt', 'date']),
         type,
@@ -587,7 +712,8 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
       if ((type || '').toUpperCase().includes('DIV') || /dividend/i.test(firstText(activity, ['description']) || '')) {
         dividendStmt.run(
           uuidv4(),
-          activityId,
+          ownerActivityId,
+          owner,
           firstText(activity, ['accountId', 'account_id']),
           firstText(activity, ['occurredAt', 'date']),
           symbol,
@@ -602,9 +728,11 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
 
     for (const dividend of payload.dividends || []) {
       const activityId = firstText(dividend, ['canonicalId', 'id', 'activity_id']) || uuidv4();
+      const ownerActivityId = `${owner}:${activityId}`;
       dividendStmt.run(
         uuidv4(),
-        activityId,
+        ownerActivityId,
+        owner,
         firstText(dividend, ['accountId', 'account_id']),
         firstText(dividend, ['occurredAt', 'date']),
         firstText(dividend, ['ticker', 'symbol', 'securitySymbol']),
@@ -622,6 +750,7 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
       netWorthStmt.run(
         uuidv4(),
         firstText(point, ['accountId', 'account_id']),
+        owner,
         snapshotDate,
         amountValue(point?.netLiquidationValueV2) ?? amountValue(point?.netLiquidationValue) ?? amountValue(point?.value),
         amountValue(point?.netDepositsV2) ?? amountValue(point?.netDeposits),
@@ -633,38 +762,40 @@ export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
 
     database.prepare(`
       INSERT INTO wealthsimple_sync_state (id, status, message, last_synced_at, raw_data)
-      VALUES ('default', 'success', ?, ?, ?)
+      VALUES (?, 'success', ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         status = excluded.status,
         message = excluded.message,
         last_synced_at = excluded.last_synced_at,
         raw_data = excluded.raw_data
-    `).run(payload.message || 'Wealthsimple sync completed.', syncedAt, JSON.stringify(payload));
+    `).run(owner, payload.message || 'Wealthsimple sync completed.', syncedAt, JSON.stringify(payload));
   });
 
   transaction();
 }
 
-export function saveWealthsimpleSyncError(message: string, raw?: unknown) {
+export function saveWealthsimpleSyncError(message: string, raw?: unknown, owner = 'me') {
+  const syncId = ownerValue(owner);
   return getDb().prepare(`
     INSERT INTO wealthsimple_sync_state (id, status, message, last_synced_at, raw_data)
-    VALUES ('default', 'error', ?, ?, ?)
+    VALUES (?, 'error', ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       status = excluded.status,
       message = excluded.message,
       last_synced_at = excluded.last_synced_at,
       raw_data = excluded.raw_data
-  `).run(message, Date.now(), raw ? JSON.stringify(raw) : null);
+  `).run(syncId, message, Date.now(), raw ? JSON.stringify(raw) : null);
 }
 
 export function getWealthsimpleSummary() {
   const database = getDb();
-  const accounts = database.prepare('SELECT * FROM wealthsimple_accounts ORDER BY name ASC').all();
-  const holdings = getPortfolioHoldings();
+  const accounts = database.prepare('SELECT * FROM wealthsimple_accounts ORDER BY owner ASC, name ASC').all();
+  const holdings = portfolioVisibleHoldings(getPortfolioHoldings());
   const dividends = database.prepare('SELECT * FROM wealthsimple_dividends ORDER BY occurred_at DESC LIMIT 100').all();
   const netWorth = database.prepare('SELECT * FROM wealthsimple_net_worth ORDER BY snapshot_date DESC LIMIT 180').all();
-  const syncState = database.prepare("SELECT * FROM wealthsimple_sync_state WHERE id = 'default'").get() || null;
-  return { accounts, holdings, dividends, netWorth, syncState };
+  const syncStates = database.prepare("SELECT * FROM wealthsimple_sync_state WHERE id IN ('me', 'spouse') ORDER BY id ASC").all();
+  const syncState = database.prepare("SELECT * FROM wealthsimple_sync_state WHERE id = 'me'").get() || syncStates[0] || null;
+  return { accounts, holdings, dividends, netWorth, syncState, syncStates };
 }
 
 export interface SpendingCategory {

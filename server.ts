@@ -57,8 +57,25 @@ const DRIVE_FILE_FIELDS = 'files(id, name, createdTime, size, mimeType)';
 const DIST_DIR = process.env.APP_DIST_DIR || path.join(process.cwd(), 'dist');
 const APP_DATA_DIR = process.env.APP_DATA_DIR || path.join(process.env.HOME || process.cwd(), '.dividend-dashboard');
 const WEALTHSIMPLE_SESSION_FILE = process.env.WEALTHSIMPLE_SESSION_FILE || path.join(APP_DATA_DIR, 'wealthsimple-session.json');
-const WEALTHSIMPLE_BRIDGE = path.join(process.cwd(), 'scripts', 'ws-api-bridge.py');
+const APP_BASE_DIR = process.env.APP_ENV_DIR || process.cwd();
+const WEALTHSIMPLE_BRIDGE = [
+  process.env.WEALTHSIMPLE_BRIDGE,
+  path.join(APP_BASE_DIR, 'scripts', 'wealthsimple_bridge.py'),
+  path.join(APP_BASE_DIR, 'resources', 'scripts', 'wealthsimple_bridge.py'),
+  path.join(process.cwd(), 'scripts', 'wealthsimple_bridge.py'),
+].find((candidate): candidate is string => Boolean(candidate && fs.existsSync(candidate))) || path.join(APP_BASE_DIR, 'scripts', 'wealthsimple_bridge.py');
 const DEFAULT_ANALYSIS_TICKERS = ['XDIV.TO', 'XEI.TO', 'EIT-UN.TO', 'ECHI.TO', 'GOOGL'];
+const WEALTHSIMPLE_OWNERS = ['me', 'spouse'] as const;
+type WealthsimpleOwner = typeof WEALTHSIMPLE_OWNERS[number];
+
+const normalizeWealthsimpleOwner = (value: unknown): WealthsimpleOwner => {
+  return value === 'spouse' ? 'spouse' : 'me';
+};
+
+const wealthsimpleSessionFile = (owner: WealthsimpleOwner) => {
+  if (owner === 'me') return WEALTHSIMPLE_SESSION_FILE;
+  return path.join(APP_DATA_DIR, `wealthsimple-session-${owner}.json`);
+};
 
 type PythonBridgeResult = {
   ok?: boolean;
@@ -70,7 +87,7 @@ type PythonBridgeResult = {
 
 const runPythonBridge = (args: string[], timeoutMs = 120000): Promise<PythonBridgeResult> => {
   return new Promise((resolve) => {
-    const pythonBin = process.env.PYTHON_BIN || 'python3';
+    const pythonBin = process.env.PYTHON_BIN || (process.platform === 'win32' ? 'py' : 'python3');
     const child = spawn(pythonBin, [WEALTHSIMPLE_BRIDGE, ...args], {
       cwd: process.cwd(),
       env: process.env,
@@ -124,9 +141,14 @@ const toPercent = (value: unknown) => {
   return Number.isFinite(parsed) ? Math.round(parsed * 1000) / 10 : null;
 };
 
+const FETCH_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 dividend-dashboard/2.1',
+  Accept: 'application/json,text/plain,*/*',
+};
+
 const fetchJson = async <T>(url: string): Promise<T | null> => {
   try {
-    const response = await fetch(url, { headers: { 'User-Agent': 'dividend-dashboard/2.1' } });
+    const response = await fetch(url, { headers: FETCH_HEADERS });
     if (!response.ok) return null;
     return await response.json() as T;
   } catch {
@@ -136,7 +158,7 @@ const fetchJson = async <T>(url: string): Promise<T | null> => {
 
 const fetchText = async (url: string): Promise<string | null> => {
   try {
-    const response = await fetch(url, { headers: { 'User-Agent': 'dividend-dashboard/2.1' } });
+    const response = await fetch(url, { headers: FETCH_HEADERS });
     if (!response.ok) return null;
     return await response.text();
   } catch {
@@ -144,10 +166,69 @@ const fetchText = async (url: string): Promise<string | null> => {
   }
 };
 
-const fetchPolymarketSignal = async (label: string, query: string, impact: Record<string, string>) => {
+const portfolioTickers = () => Array.from(new Set(portfolioAnalysisHoldings().map((holding) => String(holding.ticker || '').toUpperCase()).filter(Boolean)));
+
+const macroImpactForTicker = (label: string, ticker: string): string => {
+  const t = ticker.toUpperCase();
+  const oilPositive = new Set(['XEG', 'ENCC', 'ENB', 'CNQ', 'SU', 'CVE', 'IMO', 'TOU', 'TRP', 'PPL']);
+  const goldPositive = new Set(['ECHI', 'CEF', 'CGL', 'CGL.C', 'ABX', 'AEM', 'AGI', 'BTO', 'WPM', 'K']);
+  const bitcoinPositive = new Set(['BTCC.B', 'BTCX.B', 'BTCY', 'BTCI', 'ETHY', 'BLOX', 'HUT', 'HUTE', 'COIN']);
+  const rateSensitiveNegative = new Set(['XDIV', 'XEI', 'EIT.UN', 'VDY', 'HHL', 'LIFE', 'ZRE', 'REIT', 'BCE', 'T', 'FTS', 'EMA', 'AQN', 'PPL', 'PSA']);
+  const defensiveNeutral = new Set(['PSA', 'CASH', 'CBIL', 'ZMMK']);
+  const techNegative = new Set(['GOOGL', 'AAPL', 'MSFT', 'NVDA', 'QQC', 'TEC', 'CHQQ', 'BASE', 'PATH']);
+
+  if (label === 'Oil shock') {
+    if (oilPositive.has(t)) return 'positive';
+    if (['ECHI', 'GOOGL', 'AAPL', 'CHQQ', 'QQC', 'TEC'].includes(t)) return 'negative';
+    return 'neutral';
+  }
+  if (label === 'Fed rates') {
+    if (defensiveNeutral.has(t)) return 'neutral';
+    if (rateSensitiveNegative.has(t) || techNegative.has(t)) return 'negative';
+    return 'neutral';
+  }
+  if (label === 'Recession') {
+    if (defensiveNeutral.has(t) || goldPositive.has(t)) return 'neutral';
+    return 'negative';
+  }
+  if (label === 'Gold') {
+    if (goldPositive.has(t)) return 'positive';
+    if (bitcoinPositive.has(t)) return 'neutral';
+    return 'neutral';
+  }
+  if (label === 'Geopolitical') {
+    if (goldPositive.has(t) || oilPositive.has(t)) return 'positive';
+    if (techNegative.has(t)) return 'negative';
+    return 'neutral';
+  }
+  if (label === 'Bitcoin') {
+    if (bitcoinPositive.has(t)) return 'positive';
+    if (techNegative.has(t)) return 'positive';
+    return 'neutral';
+  }
+  return 'neutral';
+};
+
+const portfolioImpactForSignal = (label: string) => {
+  const tickers = portfolioTickers();
+  const entries = tickers.map((ticker) => [ticker, macroImpactForTicker(label, ticker)] as const);
+  return Object.fromEntries(entries.sort((a, b) => {
+    const score = (impact: string) => impact === 'negative' ? 0 : impact === 'positive' ? 1 : 2;
+    return score(a[1]) - score(b[1]) || a[0].localeCompare(b[0]);
+  }).slice(0, 18));
+};
+
+const openPolymarketMarkets = (data: { events?: Array<{ title?: string; markets?: any[] }> } | null) => {
+  return (data?.events || [])
+    .flatMap((event) => (event.markets || []).map((market) => ({ ...market, eventTitle: event.title })))
+    .filter((market) => !market.closed && market.active !== false);
+};
+
+const fetchPolymarketSignal = async (label: string, query: string) => {
   const url = `https://gamma-api.polymarket.com/public-search?q=${encodeURIComponent(query)}`;
   const data = await fetchJson<{ events?: Array<{ title?: string; markets?: any[] }> }>(url);
-  const market = data?.events?.flatMap((event) => event.markets || []).find((item) => !item.closed);
+  const markets = openPolymarketMarkets(data);
+  const market = markets.find((item) => Array.isArray(parseJsonField(item.outcomePrices)));
   const prices = parseJsonField(market?.outcomePrices) as unknown[];
   const outcomes = parseJsonField(market?.outcomes) as unknown[];
   const yesIndex = Array.isArray(outcomes) ? outcomes.findIndex((item) => String(item).toLowerCase() === 'yes') : 0;
@@ -161,9 +242,9 @@ const fetchPolymarketSignal = async (label: string, query: string, impact: Recor
     probability,
     change24h,
     trend: change24h > 0 ? 'up' : change24h < 0 ? 'down' : 'flat',
-    question: market?.question || data?.events?.[0]?.title || query,
+    question: market?.question || market?.eventTitle || query,
     volume: Number(market?.volume || 0),
-    portfolioImpact: impact,
+    portfolioImpact: portfolioImpactForSignal(label),
   };
 };
 
@@ -246,13 +327,15 @@ const fetchEconomicNews = async () => {
 
 type CacheEntry<T> = { expiresAt: number; value: T };
 const responseCache = new Map<string, CacheEntry<unknown>>();
-const getCached = async <T>(key: string, ttlMs: number, loader: () => Promise<T>): Promise<T> => {
+const getCached = async <T>(key: string, ttlMs: number, loader: () => Promise<T>, shouldCache: (value: T) => boolean = () => true): Promise<T> => {
   const hit = responseCache.get(key) as CacheEntry<T> | undefined;
   if (hit && hit.expiresAt > Date.now()) {
     return hit.value;
   }
   const value = await loader();
-  responseCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  if (shouldCache(value)) {
+    responseCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  }
   return value;
 };
 
@@ -378,43 +461,108 @@ const buildPortfolioSummary = () => {
   };
 };
 
-const macroSignals = () => getCached('analysis:macro-signals', 30 * 60 * 1000, async () => Promise.all([
-  fetchPolymarketSignal('Oil shock', 'oil price above 120', { XDIV: 'neutral', XEI: 'positive', 'EIT.UN': 'positive', ECHI: 'negative', GOOGL: 'negative' }),
-  fetchPolymarketSignal('Fed rates', 'Fed no rate cuts this year', { XDIV: 'negative', XEI: 'negative', 'EIT.UN': 'negative', ECHI: 'neutral', GOOGL: 'negative' }),
-  fetchPolymarketSignal('Recession', 'US recession Canada recession', { XDIV: 'negative', XEI: 'negative', 'EIT.UN': 'negative', ECHI: 'negative', GOOGL: 'negative' }),
-  fetchPolymarketSignal('Gold', 'gold above 3000', { XDIV: 'neutral', XEI: 'neutral', 'EIT.UN': 'neutral', ECHI: 'positive', GOOGL: 'neutral' }),
-  fetchPolymarketSignal('Geopolitical', 'geopolitical conflict escalation', { XDIV: 'negative', XEI: 'neutral', 'EIT.UN': 'neutral', ECHI: 'negative', GOOGL: 'negative' }),
-  fetchPolymarketSignal('Bitcoin', 'bitcoin above 100000', { XDIV: 'neutral', XEI: 'neutral', 'EIT.UN': 'neutral', ECHI: 'neutral', GOOGL: 'positive' }),
-]));
+const macroSignals = () => {
+  const key = `analysis:macro-signals:${portfolioTickers().join('|')}`;
+  return getCached(key, 30 * 60 * 1000, async () => Promise.all([
+    fetchPolymarketSignal('Oil shock', 'oil 2026 wti'),
+    fetchPolymarketSignal('Fed rates', 'Fed no rate cuts this year'),
+    fetchPolymarketSignal('Recession', 'US recession Canada recession'),
+    fetchPolymarketSignal('Gold', 'gold end of 2026'),
+    fetchPolymarketSignal('Geopolitical', 'Russia Ukraine ceasefire 2026'),
+    fetchPolymarketSignal('Bitcoin', 'What price will Bitcoin hit in 2026'),
+  ]), (signals) => signals.some((signal) => typeof signal.probability === 'number'));
+};
 
-const technicalSignals = () => getCached('analysis:technical', 30 * 60 * 1000, async () => {
-  const holdings = getPortfolioHoldings();
-  const tickers = holdings.length ? holdings.map((holding) => holding.ticker) : DEFAULT_ANALYSIS_TICKERS;
-  const yahooTickers = tickers
-    .filter(Boolean)
-    .map((ticker) => ticker.includes('.') || ticker.includes('-') || ticker === 'GOOGL' ? ticker : `${ticker}.TO`);
-  return Promise.all(Array.from(new Set(yahooTickers)).slice(0, 12).map(fetchTechnicalSignal));
-});
+const portfolioAnalysisHoldings = () => {
+  const summary = getWealthsimpleSummary() as {
+    holdings?: Array<{ ticker: string; shares: number; currency: string; account_name?: string | null; source?: string }>;
+  };
+  return (summary.holdings || []).filter((holding) => {
+    const ticker = String(holding.ticker || '').toUpperCase();
+    if (!ticker || ticker.startsWith('SEC-')) return false;
+    if (['BTC', 'ETH', 'SOL'].includes(ticker)) return false;
+    if (/^WSE\d+$/i.test(ticker)) return false;
+    return Number(holding.shares || 0) > 0;
+  });
+};
+
+const toYahooTicker = (ticker: string, currency?: string) => {
+  const normalized = ticker.toUpperCase();
+  if (normalized.endsWith('.TO')) return normalized.replace(/\.(?=[^.]+\.TO$)/, '-');
+  if (normalized.includes('-')) return normalized;
+  if (currency === 'USD') return normalized;
+  if (normalized.includes('.')) return `${normalized.replace(/\./g, '-')}.TO`;
+  return `${normalized}.TO`;
+};
+
+const portfolioTechnicalTickers = () => {
+  const byTicker = new Map<string, { ticker: string; currency: string; shares: number }>();
+  for (const holding of portfolioAnalysisHoldings()) {
+    const ticker = String(holding.ticker || '').toUpperCase();
+    const existing = byTicker.get(ticker);
+    byTicker.set(ticker, {
+      ticker,
+      currency: holding.currency || 'CAD',
+      shares: (existing?.shares || 0) + Number(holding.shares || 0),
+    });
+  }
+  const tickers = Array.from(byTicker.values())
+    .sort((a, b) => b.shares - a.shares)
+    .map((item) => toYahooTicker(item.ticker, item.currency));
+  return Array.from(new Set(tickers));
+};
+
+const technicalSignals = async () => {
+  const tickers = portfolioTechnicalTickers();
+  const fallback = DEFAULT_ANALYSIS_TICKERS;
+  const selected = (tickers.length ? tickers : fallback).slice(0, 36);
+  return getCached(
+    `analysis:technical:${selected.join('|')}`,
+    30 * 60 * 1000,
+    async () => {
+      const technicals = await Promise.all(selected.map(fetchTechnicalSignal));
+      const priced = technicals.filter((item) => item.price !== null);
+      return (priced.length ? priced : technicals).slice(0, 24);
+    },
+    (technicals) => technicals.some((item) => item.price !== null),
+  );
+};
+
+const butterflyRecommendations = (signals: Awaited<ReturnType<typeof macroSignals>>, technicals: Awaited<ReturnType<typeof technicalSignals>>) => {
+  const risks = signals
+    .filter((signal) => typeof signal.probability === 'number' && signal.probability >= 45)
+    .map((signal) => `${signal.label}: ${signal.probability}%`);
+  const below50 = technicals.filter((item) => item.trend === 'below_50d').map((item) => item.ticker).slice(0, 6);
+  const lowRsi = technicals.filter((item) => typeof item.rsi === 'number' && item.rsi <= 35).map((item) => `${item.ticker} RSI ${item.rsi}`).slice(0, 6);
+  const highRsi = technicals.filter((item) => typeof item.rsi === 'number' && item.rsi >= 70).map((item) => `${item.ticker} RSI ${item.rsi}`).slice(0, 6);
+
+  return [
+    `Portfolio universe: ${portfolioTechnicalTickers().length || DEFAULT_ANALYSIS_TICKERS.length} non-Direct-Indexing stock/ETF tickers from your Wealthsimple accounts.`,
+    risks.length ? `Macro watch: ${risks.join('; ')}.` : 'Macro probabilities are below the watch threshold.',
+    lowRsi.length ? `Potential pullback watchlist: ${lowRsi.join(', ')}.` : below50.length ? `Below 50-day trend watchlist: ${below50.join(', ')}.` : 'No major technical pullback watchlist from current holdings.',
+    highRsi.length ? `Trim or wait list: ${highRsi.join(', ')}.` : 'No current holding is flashing a strong RSI overextension signal.',
+  ];
+};
 
 const economicNews = () => getCached('analysis:news', 30 * 60 * 1000, fetchEconomicNews);
 
 const syncWealthsimpleIfDue = async () => {
   try {
-    if (!fs.existsSync(WEALTHSIMPLE_SESSION_FILE)) {
-      return;
-    }
-
     const summary = getWealthsimpleSummary() as { syncState?: { last_synced_at?: number } | null };
     const lastSyncedAt = Number(summary.syncState?.last_synced_at || 0);
     if (Date.now() - lastSyncedAt < 24 * 60 * 60 * 1000) {
       return;
     }
 
-    const result = await runPythonBridge(['sync', '--session-file', WEALTHSIMPLE_SESSION_FILE], 180000);
-    if (result.ok) {
-      saveWealthsimpleSnapshot(result);
-    } else {
-      saveWealthsimpleSyncError(result.error || 'Scheduled Wealthsimple sync failed.', result);
+    for (const owner of WEALTHSIMPLE_OWNERS) {
+      const sessionFile = wealthsimpleSessionFile(owner);
+      if (!fs.existsSync(sessionFile)) continue;
+      const result = await runPythonBridge(['sync', '--session-file', sessionFile], 180000);
+      if (result.ok) {
+        saveWealthsimpleSnapshot({ ...result, owner });
+      } else {
+        saveWealthsimpleSyncError(result.error || 'Scheduled Wealthsimple sync failed.', result, owner);
+      }
     }
   } catch (error) {
     console.error('Scheduled Wealthsimple sync error:', error);
@@ -925,6 +1073,7 @@ app.get('/api/wealthsimple/summary', (req, res) => {
 
 app.post('/api/wealthsimple/login', async (req, res) => {
   const { username, password, otp } = req.body ?? {};
+  const owner = normalizeWealthsimpleOwner(req.body?.owner);
   if (!username || !password) {
     return res.status(400).json({ error: 'username and password are required.' });
   }
@@ -935,17 +1084,17 @@ app.post('/api/wealthsimple/login', async (req, res) => {
       'login',
       '--username', String(username),
       '--password', String(password),
-      '--session-file', WEALTHSIMPLE_SESSION_FILE,
+      '--session-file', wealthsimpleSessionFile(owner),
     ];
     if (otp) {
       args.push('--otp', String(otp));
     }
     const result = await runPythonBridge(args, 120000);
     if (!result.ok) {
-      saveWealthsimpleSyncError(result.error || 'Wealthsimple login failed.', result);
+      saveWealthsimpleSyncError(result.error || 'Wealthsimple login failed.', result, owner);
       return res.status(result.code === 'otp_required' ? 409 : 400).json(result);
     }
-    res.json(result);
+    res.json({ ...result, owner });
   } catch (error) {
     console.error('Wealthsimple login error:', error);
     res.status(500).json({ error: 'Failed to run Wealthsimple login.' });
@@ -954,6 +1103,7 @@ app.post('/api/wealthsimple/login', async (req, res) => {
 
 app.post('/api/wealthsimple/connect', async (req, res) => {
   const { username, password, otp } = req.body ?? {};
+  const owner = normalizeWealthsimpleOwner(req.body?.owner);
   if (!username || !password) {
     return res.status(400).json({ error: 'username and password are required.' });
   }
@@ -964,15 +1114,15 @@ app.post('/api/wealthsimple/connect', async (req, res) => {
       'login',
       '--username', String(username),
       '--password', String(password),
-      '--session-file', WEALTHSIMPLE_SESSION_FILE,
+      '--session-file', wealthsimpleSessionFile(owner),
     ];
     if (otp) args.push('--otp', String(otp));
     const result = await runPythonBridge(args, 120000);
     if (!result.ok) {
-      saveWealthsimpleSyncError(result.error || 'Wealthsimple connect failed.', result);
+      saveWealthsimpleSyncError(result.error || 'Wealthsimple connect failed.', result, owner);
       return res.status(result.code === 'otp_required' ? 409 : 400).json(result);
     }
-    res.json(result);
+    res.json({ ...result, owner });
   } catch (error) {
     console.error('Wealthsimple connect error:', error);
     res.status(500).json({ error: 'Failed to connect Wealthsimple.' });
@@ -982,14 +1132,39 @@ app.post('/api/wealthsimple/connect', async (req, res) => {
 app.post('/api/wealthsimple/sync', async (req, res) => {
   try {
     await fs.promises.mkdir(APP_DATA_DIR, { recursive: true });
-    const result = await runPythonBridge(['sync', '--session-file', WEALTHSIMPLE_SESSION_FILE], 180000);
-    if (!result.ok) {
-      saveWealthsimpleSyncError(result.error || 'Wealthsimple sync failed.', result);
-      return res.status(400).json(result);
+    const requestedOwner = req.body?.owner ? normalizeWealthsimpleOwner(req.body.owner) : null;
+    const owners = requestedOwner ? [requestedOwner] : WEALTHSIMPLE_OWNERS;
+    const results = [];
+    const errors = [];
+
+    for (const owner of owners) {
+      const sessionFile = wealthsimpleSessionFile(owner);
+      if (!fs.existsSync(sessionFile)) {
+        errors.push({ owner, ok: false, code: 'missing_session', error: `No Wealthsimple session for ${owner}. Log in first.` });
+        continue;
+      }
+      const result = await runPythonBridge(['sync', '--session-file', sessionFile], 180000);
+      if (!result.ok) {
+        saveWealthsimpleSyncError(result.error || 'Wealthsimple sync failed.', result, owner);
+        errors.push({ ...result, owner });
+        continue;
+      }
+
+      saveWealthsimpleSnapshot({ ...result, owner });
+      results.push({ ...result, owner });
     }
 
-    saveWealthsimpleSnapshot(result);
-    res.json({ ...result, summary: getWealthsimpleSummary() });
+    if (!results.length && errors.length) {
+      return res.status(400).json({ ok: false, results, errors, error: errors[0].error || 'Wealthsimple sync failed.' });
+    }
+
+    res.json({
+      ok: true,
+      results,
+      errors,
+      message: results.length > 1 ? 'Family Wealthsimple accounts synced.' : (results[0]?.message || 'Wealthsimple sync completed.'),
+      summary: getWealthsimpleSummary(),
+    });
   } catch (error) {
     console.error('Wealthsimple sync error:', error);
     res.status(500).json({ error: 'Failed to sync Wealthsimple data.' });
@@ -998,6 +1173,7 @@ app.post('/api/wealthsimple/sync', async (req, res) => {
 
 app.get('/api/analysis/macro-signals', async (req, res) => {
   try {
+    if (req.query.refresh) responseCache.clear();
     res.json({ generatedAt: new Date().toISOString(), signals: await macroSignals() });
   } catch (error) {
     console.error('Macro signal error:', error);
@@ -1007,6 +1183,7 @@ app.get('/api/analysis/macro-signals', async (req, res) => {
 
 app.get('/api/analysis/technical', async (req, res) => {
   try {
+    if (req.query.refresh) responseCache.clear();
     res.json({ generatedAt: new Date().toISOString(), technicals: await technicalSignals() });
   } catch (error) {
     console.error('Technical analysis error:', error);
@@ -1016,6 +1193,7 @@ app.get('/api/analysis/technical', async (req, res) => {
 
 app.get('/api/analysis/news', async (req, res) => {
   try {
+    if (req.query.refresh) responseCache.clear();
     res.json({ generatedAt: new Date().toISOString(), news: await economicNews() });
   } catch (error) {
     console.error('Economic news error:', error);
@@ -1025,51 +1203,38 @@ app.get('/api/analysis/news', async (req, res) => {
 
 app.get('/api/analysis/overview', async (req, res) => {
   try {
+    if (req.query.refresh) responseCache.clear();
     const [signals, technicals, news] = await Promise.all([macroSignals(), technicalSignals(), economicNews()]);
-    const risks = signals
-      .filter((signal) => typeof signal.probability === 'number' && signal.probability >= 45)
-      .map((signal) => `${signal.label}: ${signal.probability}%`);
     res.json({
       generatedAt: new Date().toISOString(),
-      holdings: getPortfolioHoldings(),
+      holdings: (getWealthsimpleSummary() as { holdings?: unknown[] }).holdings || [],
       signals,
       technicals,
       news,
-      chain: [
-        risks.length ? `Macro watch: ${risks.join('; ')}` : 'Macro probabilities are below the watch threshold.',
-        'Translate macro pressure into ETF exposure checks before entering buy windows.',
-        'Use RSI/MA/MACD only as timing context; dividend record dates remain the primary strategy constraint.',
-      ],
+      chain: butterflyRecommendations(signals, technicals),
     });
   } catch (error) {
     console.error('Analysis overview error:', error);
-    res.json({ generatedAt: new Date().toISOString(), holdings: getPortfolioHoldings(), signals: [], technicals: [], news: [], chain: ['Analysis feeds are temporarily unavailable.'] });
+    res.json({ generatedAt: new Date().toISOString(), holdings: (getWealthsimpleSummary() as { holdings?: unknown[] }).holdings || [], signals: [], technicals: [], news: [], chain: ['Analysis feeds are temporarily unavailable.'] });
   }
 });
 
 app.get('/api/butterfly-analysis', async (req, res) => {
   try {
+    if (req.query.refresh) responseCache.clear();
     const [signals, technicals, news] = await Promise.all([
       macroSignals(),
       technicalSignals(),
       economicNews(),
     ]);
 
-    const risks = signals
-      .filter((signal) => typeof signal.probability === 'number' && signal.probability >= 45)
-      .map((signal) => `${signal.label}: ${signal.probability}% probability`);
-
     res.json({
       generatedAt: new Date().toISOString(),
-      holdings: getPortfolioHoldings(),
+      holdings: (getWealthsimpleSummary() as { holdings?: unknown[] }).holdings || [],
       signals,
       technicals,
       news,
-      recommendations: [
-        risks.length ? `Watch elevated macro signals: ${risks.join('; ')}.` : 'No macro signal is above the dashboard watch threshold.',
-        'Compare dividend capture windows with ex-dividend dates before adding new exposure.',
-        'Prioritize position sizing against the CAD 8,100 monthly passive income target.',
-      ],
+      recommendations: butterflyRecommendations(signals, technicals),
     });
   } catch (error) {
     console.error('Butterfly analysis error:', error);
