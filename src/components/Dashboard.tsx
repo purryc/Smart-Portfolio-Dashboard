@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarRange, CheckCircle2, DollarSign, FileText, FolderOpen, HardDrive, RefreshCw, Sparkles, TrendingDown, TrendingUp, Calendar, Clock, Settings } from 'lucide-react';
+import { CalendarRange, CheckCircle2, CreditCard, DollarSign, FileText, FolderOpen, HardDrive, RefreshCw, Sparkles, TrendingDown, TrendingUp, Calendar, Clock, Settings, Wallet, Signal } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { parseCsvContents, Transaction } from '../utils/parseCsv';
 import DividendCalendar from './DividendCalendar';
 import TradeScheduleManager from './TradeScheduleManager';
 import FileWatcherConfig from './FileWatcherConfig';
+import SpendingDashboard from './SpendingDashboard';
+import WealthsimplePanel from './WealthsimplePanel';
+import ButterflyAnalysisPanel from './ButterflyAnalysisPanel';
 
 type ImportedFile = { id: string; name: string; size?: string; fullPath?: string };
 type ChartMode = 'cad' | 'usd' | 'totalCad';
-type ViewMode = 'dashboard' | 'dividends' | 'schedules' | 'watcher';
+type ViewMode = 'dashboard' | 'dividends' | 'schedules' | 'watcher' | 'spending' | 'wealthsimple' | 'analysis';
 type InsightBlock = { headline?: string; summary?: string; increaseDrivers?: string[]; decreaseDrivers?: string[]; watchlist?: string[] };
 type MonthSummary = { count: number; cadTotal: number; usdTotal: number; totalInCad: number; topTickers: Array<{ ticker: string; amountInCad: number }> };
 type TickerDelta = { ticker: string; deltaInCad: number };
@@ -183,7 +186,7 @@ export default function Dashboard() {
         </header>
 
         {/* Tab Navigation */}
-        <div className="flex gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm">
+        <div className="flex flex-wrap gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm">
           <button
             onClick={() => setViewMode('dashboard')}
             className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
@@ -204,7 +207,7 @@ export default function Dashboard() {
             }`}
           >
             <Calendar className="h-4 w-4" />
-            Dividend Calendar
+            Strategy
           </button>
           <button
             onClick={() => setViewMode('schedules')}
@@ -227,6 +230,39 @@ export default function Dashboard() {
           >
             <Settings className="h-4 w-4" />
             Auto Import
+          </button>
+          <button
+            onClick={() => setViewMode('spending')}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              viewMode === 'spending'
+                ? 'bg-rose-700 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <CreditCard className="h-4 w-4" />
+            Spending
+          </button>
+          <button
+            onClick={() => setViewMode('wealthsimple')}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              viewMode === 'wealthsimple'
+                ? 'bg-emerald-700 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <Wallet className="h-4 w-4" />
+            Portfolio
+          </button>
+          <button
+            onClick={() => setViewMode('analysis')}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
+              viewMode === 'analysis'
+                ? 'bg-indigo-700 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <Signal className="h-4 w-4" />
+            Butterfly
           </button>
         </div>
         
@@ -262,6 +298,24 @@ export default function Dashboard() {
           {viewMode === 'watcher' && (
             <div className="col-span-full">
               <FileWatcherConfig />
+            </div>
+          )}
+          
+          {viewMode === 'spending' && (
+            <div className="col-span-full">
+              <SpendingDashboard />
+            </div>
+          )}
+
+          {viewMode === 'wealthsimple' && (
+            <div className="col-span-full">
+              <WealthsimplePanel />
+            </div>
+          )}
+
+          {viewMode === 'analysis' && (
+            <div className="col-span-full">
+              <ButterflyAnalysisPanel />
             </div>
           )}
 

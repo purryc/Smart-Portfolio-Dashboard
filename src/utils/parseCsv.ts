@@ -76,19 +76,6 @@ const readNumber = (row: Record<string, unknown>, keys: string[]) => {
   return 0;
 };
 
-const extractTicker = (description: string) => {
-  const leadingTicker = description.match(/^([A-Z0-9.-]+)\s+-/);
-  if (leadingTicker) {
-    return leadingTicker[1];
-  }
-
-  const bracketTicker = description.match(/\(([A-Z0-9.-]+)\)/);
-  if (bracketTicker) {
-    return bracketTicker[1];
-  }
-
-  return undefined;
-};
 
 export const parseCsvFiles = async (files: File[]): Promise<Transaction[]> => {
   const contents = await Promise.all(files.map((file) => file.text()));

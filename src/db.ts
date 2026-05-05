@@ -1,9 +1,9 @@
 import Database from 'better-sqlite3';
-import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import path from 'path';
+import { v4 as uuidv4 } from 'uuid';
 
-// 数据库文件位置 - 用户目录
 const getDbPath = () => {
   const appDataPath = process.env.APP_DATA_DIR || path.join(os.homedir(), '.dividend-dashboard');
   if (!fs.existsSync(appDataPath)) {
@@ -14,18 +14,30 @@ const getDbPath = () => {
 
 let db: Database.Database | null = null;
 
-export function initializeDb() {
-  if (db) return db;
-  
-  const dbPath = getDbPath();
-  db = new Database(dbPath);
-  
-  // 创建表
-  db.exec(`
-    -- 分红日期表
-    CREATE TABLE IF NOT EXISTS dividend_events (
+const hasColumn = (database: Database.Database, table: string, column: string) => {
+  const columns = database.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return columns.some((item) => item.name === column);
+};
+
+const tableSql = (database: Database.Database, table: string) => {
+  const row = database
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(table) as { sql?: string } | undefined;
+  return row?.sql || '';
+};
+
+const migrateDividendEvents = (database: Database.Database) => {
+  const sql = tableSql(database, 'dividend_events');
+  if (!sql || !/ticker\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(sql)) {
+    return;
+  }
+
+  database.exec(`
+    ALTER TABLE dividend_events RENAME TO dividend_events_old;
+
+    CREATE TABLE dividend_events (
       id TEXT PRIMARY KEY,
-      ticker TEXT NOT NULL UNIQUE,
+      ticker TEXT NOT NULL,
       record_date TEXT,
       ex_dividend_date TEXT NOT NULL,
       payment_date TEXT NOT NULL,
@@ -35,7 +47,56 @@ export function initializeDb() {
       updated_at INTEGER NOT NULL
     );
 
-    -- 交易计划表
+    INSERT INTO dividend_events (
+      id, ticker, record_date, ex_dividend_date, payment_date, amount, currency, fetched_at, updated_at
+    )
+    SELECT id, ticker, record_date, ex_dividend_date, payment_date, amount, currency, fetched_at, updated_at
+    FROM dividend_events_old;
+
+    DROP TABLE dividend_events_old;
+  `);
+};
+
+const ensureColumn = (database: Database.Database, table: string, column: string, definition: string) => {
+  if (!hasColumn(database, table, column)) {
+    database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+};
+
+export function initializeDb() {
+  if (db) return db;
+
+  db = new Database(getDbPath());
+  db.pragma('foreign_keys = ON');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS dividend_events (
+      id TEXT PRIMARY KEY,
+      ticker TEXT NOT NULL,
+      record_date TEXT,
+      ex_dividend_date TEXT NOT NULL,
+      payment_date TEXT NOT NULL,
+      amount REAL NOT NULL,
+      currency TEXT DEFAULT 'CAD',
+      fetched_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS dividends (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      date TEXT NOT NULL,
+      transaction TEXT NOT NULL,
+      description TEXT,
+      amount REAL NOT NULL,
+      balance REAL,
+      currency TEXT DEFAULT 'CAD',
+      ticker TEXT,
+      account TEXT,
+      source_file TEXT,
+      created_at TEXT,
+      UNIQUE(date, transaction, description, amount, currency, ticker, account, source_file)
+    );
+
     CREATE TABLE IF NOT EXISTS trade_schedules (
       id TEXT PRIMARY KEY,
       ticker TEXT NOT NULL,
@@ -50,12 +111,129 @@ export function initializeDb() {
       updated_at INTEGER NOT NULL
     );
 
-    -- 创建索引以加快查询
+    CREATE TABLE IF NOT EXISTS portfolio_holdings (
+      id TEXT PRIMARY KEY,
+      ticker TEXT NOT NULL UNIQUE,
+      shares REAL NOT NULL DEFAULT 0,
+      cost_basis REAL,
+      market_value REAL,
+      currency TEXT DEFAULT 'CAD',
+      account_name TEXT,
+      allocation_target REAL,
+      source TEXT DEFAULT 'manual',
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wealthsimple_accounts (
+      id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL UNIQUE,
+      name TEXT,
+      number TEXT,
+      account_type TEXT,
+      currency TEXT,
+      net_liquidation_value REAL,
+      raw_data TEXT,
+      synced_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wealthsimple_activities (
+      id TEXT PRIMARY KEY,
+      activity_id TEXT NOT NULL UNIQUE,
+      account_id TEXT,
+      occurred_at TEXT,
+      type TEXT,
+      subtype TEXT,
+      description TEXT,
+      amount REAL,
+      currency TEXT,
+      symbol TEXT,
+      raw_data TEXT,
+      synced_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wealthsimple_dividends (
+      id TEXT PRIMARY KEY,
+      activity_id TEXT UNIQUE,
+      account_id TEXT,
+      occurred_at TEXT,
+      ticker TEXT,
+      amount REAL,
+      currency TEXT,
+      description TEXT,
+      raw_data TEXT,
+      synced_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wealthsimple_net_worth (
+      id TEXT PRIMARY KEY,
+      account_id TEXT,
+      snapshot_date TEXT NOT NULL,
+      net_liquidation_value REAL,
+      net_deposits REAL,
+      currency TEXT DEFAULT 'CAD',
+      raw_data TEXT,
+      synced_at INTEGER NOT NULL,
+      UNIQUE(account_id, snapshot_date)
+    );
+
+    CREATE TABLE IF NOT EXISTS wealthsimple_sync_state (
+      id TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      message TEXT,
+      last_synced_at INTEGER,
+      raw_data TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS spending_categories (
+      id TEXT PRIMARY KEY,
+      category_name TEXT NOT NULL,
+      emoji TEXT DEFAULT 'CARD',
+      keywords TEXT NOT NULL,
+      monthly_budget REAL,
+      color TEXT DEFAULT '#64748b',
+      expense_kind TEXT DEFAULT 'discretionary' CHECK (expense_kind IN ('fixed', 'discretionary')),
+      is_essential INTEGER DEFAULT 0,
+      is_active INTEGER DEFAULT 1
+    );
+
+    CREATE TABLE IF NOT EXISTS spending_transactions (
+      id TEXT PRIMARY KEY,
+      account_type TEXT NOT NULL CHECK (account_type IN ('credit_card', 'chequing')),
+      transaction_date TEXT NOT NULL,
+      post_date TEXT,
+      type TEXT,
+      description TEXT NOT NULL,
+      amount REAL NOT NULL,
+      currency TEXT DEFAULT 'CAD',
+      category TEXT,
+      merchant TEXT,
+      raw_data TEXT,
+      source_file TEXT,
+      created_at INTEGER NOT NULL
+    );
+  `);
+
+  migrateDividendEvents(db);
+  ensureColumn(db, 'spending_categories', 'expense_kind', "TEXT DEFAULT 'discretionary' CHECK (expense_kind IN ('fixed', 'discretionary'))");
+  ensureColumn(db, 'spending_categories', 'is_essential', 'INTEGER DEFAULT 0');
+
+  db.exec(`
     CREATE INDEX IF NOT EXISTS idx_dividend_ticker ON dividend_events(ticker);
+    CREATE INDEX IF NOT EXISTS idx_dividend_ex_date ON dividend_events(ex_dividend_date);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dividend_event_identity
+      ON dividend_events(ticker, ex_dividend_date, payment_date, amount);
     CREATE INDEX IF NOT EXISTS idx_trade_planned_date ON trade_schedules(planned_date);
     CREATE INDEX IF NOT EXISTS idx_trade_status ON trade_schedules(status);
+    CREATE INDEX IF NOT EXISTS idx_holdings_ticker ON portfolio_holdings(ticker);
+    CREATE INDEX IF NOT EXISTS idx_ws_activities_symbol ON wealthsimple_activities(symbol);
+    CREATE INDEX IF NOT EXISTS idx_ws_dividends_ticker ON wealthsimple_dividends(ticker);
+    CREATE INDEX IF NOT EXISTS idx_spending_date ON spending_transactions(transaction_date);
+    CREATE INDEX IF NOT EXISTS idx_spending_category ON spending_transactions(category);
+    CREATE INDEX IF NOT EXISTS idx_spending_account ON spending_transactions(account_type);
   `);
-  
+
+  seedDefaultCategories();
+  seedDefaultPortfolioHoldings();
   return db;
 }
 
@@ -65,6 +243,8 @@ export function getDb() {
   }
   return db!;
 }
+
+export const getDatabase = getDb;
 
 export interface DividendEvent {
   id: string;
@@ -92,23 +272,30 @@ export interface TradeSchedule {
   updated_at: number;
 }
 
-// 分红事件操作
+export interface PortfolioHolding {
+  id: string;
+  ticker: string;
+  shares: number;
+  cost_basis: number | null;
+  market_value: number | null;
+  currency: string;
+  account_name: string | null;
+  allocation_target: number | null;
+  source: string;
+  updated_at: number;
+}
+
 export function upsertDividendEvent(event: Omit<DividendEvent, 'fetched_at' | 'updated_at'>) {
-  const db = getDb();
+  const database = getDb();
   const now = Date.now();
-  const stmt = db.prepare(`
+  return database.prepare(`
     INSERT INTO dividend_events (id, ticker, record_date, ex_dividend_date, payment_date, amount, currency, fetched_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(ticker) DO UPDATE SET
+    ON CONFLICT(ticker, ex_dividend_date, payment_date, amount) DO UPDATE SET
       record_date = excluded.record_date,
-      ex_dividend_date = excluded.ex_dividend_date,
-      payment_date = excluded.payment_date,
-      amount = excluded.amount,
       currency = excluded.currency,
       updated_at = excluded.updated_at
-  `);
-  
-  return stmt.run(
+  `).run(
     event.id,
     event.ticker,
     event.record_date,
@@ -117,32 +304,33 @@ export function upsertDividendEvent(event: Omit<DividendEvent, 'fetched_at' | 'u
     event.amount,
     event.currency,
     now,
-    now
+    now,
   );
 }
 
 export function getDividendEvent(ticker: string): DividendEvent | null {
-  const db = getDb();
-  const stmt = db.prepare('SELECT * FROM dividend_events WHERE ticker = ?');
-  return stmt.get(ticker) as DividendEvent | null;
+  return getDb()
+    .prepare('SELECT * FROM dividend_events WHERE ticker = ? ORDER BY ex_dividend_date DESC LIMIT 1')
+    .get(ticker) as DividendEvent | null;
 }
 
 export function getAllDividendEvents(): DividendEvent[] {
-  const db = getDb();
-  const stmt = db.prepare('SELECT * FROM dividend_events ORDER BY payment_date ASC');
-  return stmt.all() as DividendEvent[];
+  return getDb()
+    .prepare('SELECT * FROM dividend_events ORDER BY ex_dividend_date ASC, payment_date ASC')
+    .all() as DividendEvent[];
 }
 
-// 交易计划操作
+export function getDividendTickers(): string[] {
+  const rows = getDb().prepare('SELECT DISTINCT ticker FROM dividend_events ORDER BY ticker ASC').all() as Array<{ ticker: string }>;
+  return rows.map((row) => row.ticker);
+}
+
 export function createTradeSchedule(schedule: Omit<TradeSchedule, 'created_at' | 'updated_at'>) {
-  const db = getDb();
   const now = Date.now();
-  const stmt = db.prepare(`
+  return getDb().prepare(`
     INSERT INTO trade_schedules (id, ticker, action, planned_date, quantity, target_price, notes, google_calendar_event_id, status, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  
-  return stmt.run(
+  `).run(
     schedule.id,
     schedule.ticker,
     schedule.action,
@@ -153,38 +341,604 @@ export function createTradeSchedule(schedule: Omit<TradeSchedule, 'created_at' |
     schedule.google_calendar_event_id,
     schedule.status,
     now,
-    now
+    now,
   );
 }
 
 export function getTradeSchedule(id: string): TradeSchedule | null {
-  const db = getDb();
-  const stmt = db.prepare('SELECT * FROM trade_schedules WHERE id = ?');
-  return stmt.get(id) as TradeSchedule | null;
+  return getDb().prepare('SELECT * FROM trade_schedules WHERE id = ?').get(id) as TradeSchedule | null;
 }
 
 export function getAllTradeSchedules(): TradeSchedule[] {
-  const db = getDb();
-  const stmt = db.prepare('SELECT * FROM trade_schedules ORDER BY planned_date ASC');
-  return stmt.all() as TradeSchedule[];
+  return getDb().prepare('SELECT * FROM trade_schedules ORDER BY planned_date ASC').all() as TradeSchedule[];
 }
 
 export function updateTradeScheduleStatus(id: string, status: 'PENDING' | 'COMPLETED' | 'CANCELLED') {
-  const db = getDb();
-  const now = Date.now();
-  const stmt = db.prepare('UPDATE trade_schedules SET status = ?, updated_at = ? WHERE id = ?');
-  return stmt.run(status, now, id);
+  return getDb().prepare('UPDATE trade_schedules SET status = ?, updated_at = ? WHERE id = ?').run(status, Date.now(), id);
 }
 
 export function updateTradeScheduleCalendarId(id: string, eventId: string) {
-  const db = getDb();
-  const now = Date.now();
-  const stmt = db.prepare('UPDATE trade_schedules SET google_calendar_event_id = ?, updated_at = ? WHERE id = ?');
-  return stmt.run(eventId, now, id);
+  return getDb().prepare('UPDATE trade_schedules SET google_calendar_event_id = ?, updated_at = ? WHERE id = ?').run(eventId, Date.now(), id);
 }
 
 export function deleteTradeSchedule(id: string) {
-  const db = getDb();
-  const stmt = db.prepare('DELETE FROM trade_schedules WHERE id = ?');
-  return stmt.run(id);
+  return getDb().prepare('DELETE FROM trade_schedules WHERE id = ?').run(id);
+}
+
+export function upsertPortfolioHolding(holding: {
+  ticker: string;
+  shares?: number;
+  cost_basis?: number | null;
+  market_value?: number | null;
+  currency?: string;
+  account_name?: string | null;
+  allocation_target?: number | null;
+  source?: string;
+}) {
+  const now = Date.now();
+  const id = uuidv4();
+  return getDb().prepare(`
+    INSERT INTO portfolio_holdings (
+      id, ticker, shares, cost_basis, market_value, currency, account_name, allocation_target, source, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(ticker) DO UPDATE SET
+      shares = excluded.shares,
+      cost_basis = excluded.cost_basis,
+      market_value = excluded.market_value,
+      currency = excluded.currency,
+      account_name = excluded.account_name,
+      allocation_target = COALESCE(portfolio_holdings.allocation_target, excluded.allocation_target),
+      source = excluded.source,
+      updated_at = excluded.updated_at
+  `).run(
+    id,
+    holding.ticker.toUpperCase(),
+    holding.shares ?? 0,
+    holding.cost_basis ?? null,
+    holding.market_value ?? null,
+    holding.currency || 'CAD',
+    holding.account_name ?? null,
+    holding.allocation_target ?? null,
+    holding.source || 'manual',
+    now,
+  );
+}
+
+export function getPortfolioHoldings(): PortfolioHolding[] {
+  return getDb().prepare('SELECT * FROM portfolio_holdings ORDER BY market_value DESC, ticker ASC').all() as PortfolioHolding[];
+}
+
+const seedDefaultPortfolioHoldings = () => {
+  const defaults = [
+    { ticker: 'XDIV', allocation_target: 40 },
+    { ticker: 'XEI', allocation_target: 25 },
+    { ticker: 'EIT.UN', allocation_target: 20 },
+    { ticker: 'ECHI', allocation_target: 15 },
+    { ticker: 'GOOGL', allocation_target: null, currency: 'USD' },
+  ];
+
+  const stmt = getDb().prepare(`
+    INSERT OR IGNORE INTO portfolio_holdings (
+      id, ticker, shares, cost_basis, market_value, currency, account_name, allocation_target, source, updated_at
+    )
+    VALUES (?, ?, 0, NULL, NULL, ?, 'Target Portfolio', ?, 'seed', ?)
+  `);
+
+  for (const item of defaults) {
+    stmt.run(uuidv4(), item.ticker, item.currency || 'CAD', item.allocation_target, Date.now());
+  }
+};
+
+type WealthsimpleSyncPayload = {
+  accounts?: any[];
+  holdings?: any[];
+  activities?: any[];
+  dividends?: any[];
+  netWorth?: any[];
+  message?: string;
+};
+
+const amountValue = (value: any): number | null => {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const parsed = Number(value.replace(/[$,\s]/g, ''));
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (typeof value === 'object') {
+    if (typeof value.amount === 'number') return value.amount;
+    if (typeof value.cents === 'number') return value.cents / 100;
+  }
+  return null;
+};
+
+const firstText = (item: any, keys: string[]) => {
+  for (const key of keys) {
+    const value = item?.[key];
+    if (value !== null && value !== undefined && String(value).trim()) {
+      return String(value).trim();
+    }
+  }
+  return null;
+};
+
+export function saveWealthsimpleSnapshot(payload: WealthsimpleSyncPayload) {
+  const database = getDb();
+  const syncedAt = Date.now();
+
+  const accountStmt = database.prepare(`
+    INSERT INTO wealthsimple_accounts (id, account_id, name, number, account_type, currency, net_liquidation_value, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(account_id) DO UPDATE SET
+      name = excluded.name,
+      number = excluded.number,
+      account_type = excluded.account_type,
+      currency = excluded.currency,
+      net_liquidation_value = excluded.net_liquidation_value,
+      raw_data = excluded.raw_data,
+      synced_at = excluded.synced_at
+  `);
+
+  const holdingStmt = database.prepare(`
+    INSERT INTO portfolio_holdings (id, ticker, shares, cost_basis, market_value, currency, account_name, allocation_target, source, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'wealthsimple', ?)
+    ON CONFLICT(ticker) DO UPDATE SET
+      shares = excluded.shares,
+      cost_basis = excluded.cost_basis,
+      market_value = excluded.market_value,
+      currency = excluded.currency,
+      account_name = excluded.account_name,
+      source = excluded.source,
+      updated_at = excluded.updated_at
+  `);
+
+  const activityStmt = database.prepare(`
+    INSERT INTO wealthsimple_activities (id, activity_id, account_id, occurred_at, type, subtype, description, amount, currency, symbol, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(activity_id) DO UPDATE SET
+      account_id = excluded.account_id,
+      occurred_at = excluded.occurred_at,
+      type = excluded.type,
+      subtype = excluded.subtype,
+      description = excluded.description,
+      amount = excluded.amount,
+      currency = excluded.currency,
+      symbol = excluded.symbol,
+      raw_data = excluded.raw_data,
+      synced_at = excluded.synced_at
+  `);
+
+  const dividendStmt = database.prepare(`
+    INSERT INTO wealthsimple_dividends (id, activity_id, account_id, occurred_at, ticker, amount, currency, description, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(activity_id) DO UPDATE SET
+      account_id = excluded.account_id,
+      occurred_at = excluded.occurred_at,
+      ticker = excluded.ticker,
+      amount = excluded.amount,
+      currency = excluded.currency,
+      description = excluded.description,
+      raw_data = excluded.raw_data,
+      synced_at = excluded.synced_at
+  `);
+
+  const netWorthStmt = database.prepare(`
+    INSERT INTO wealthsimple_net_worth (id, account_id, snapshot_date, net_liquidation_value, net_deposits, currency, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(account_id, snapshot_date) DO UPDATE SET
+      net_liquidation_value = excluded.net_liquidation_value,
+      net_deposits = excluded.net_deposits,
+      currency = excluded.currency,
+      raw_data = excluded.raw_data,
+      synced_at = excluded.synced_at
+  `);
+
+  const transaction = database.transaction(() => {
+    for (const account of payload.accounts || []) {
+      const accountId = firstText(account, ['id', 'account_id', 'canonicalId']) || uuidv4();
+      accountStmt.run(
+        uuidv4(),
+        accountId,
+        firstText(account, ['description', 'name', 'label']),
+        firstText(account, ['number']),
+        firstText(account, ['unifiedAccountType', 'type', 'account_type']),
+        firstText(account, ['currency']) || 'CAD',
+        amountValue(account?.financials?.currentCombined?.netLiquidationValue) ?? amountValue(account?.netLiquidationValue),
+        JSON.stringify(account),
+        syncedAt,
+      );
+    }
+
+    for (const holding of payload.holdings || []) {
+      const ticker = firstText(holding, ['ticker', 'symbol', 'stockSymbol', 'securitySymbol']);
+      if (!ticker) continue;
+      holdingStmt.run(
+        uuidv4(),
+        ticker.toUpperCase(),
+        amountValue(holding?.shares) ?? amountValue(holding?.quantity) ?? 0,
+        amountValue(holding?.costBasis) ?? amountValue(holding?.bookValue),
+        amountValue(holding?.marketValue) ?? amountValue(holding?.currentValue),
+        firstText(holding, ['currency']) || 'CAD',
+        firstText(holding, ['accountName', 'account_name', 'accountId']),
+        syncedAt,
+      );
+    }
+
+    for (const activity of payload.activities || []) {
+      const activityId = firstText(activity, ['canonicalId', 'id', 'activity_id']) || uuidv4();
+      const symbol = firstText(activity, ['symbol', 'ticker', 'securitySymbol']);
+      const type = firstText(activity, ['type']);
+      activityStmt.run(
+        uuidv4(),
+        activityId,
+        firstText(activity, ['accountId', 'account_id']),
+        firstText(activity, ['occurredAt', 'date']),
+        type,
+        firstText(activity, ['subType', 'subtype']),
+        firstText(activity, ['description']),
+        amountValue(activity?.amount),
+        firstText(activity, ['currency']) || 'CAD',
+        symbol,
+        JSON.stringify(activity),
+        syncedAt,
+      );
+
+      if ((type || '').toUpperCase().includes('DIV') || /dividend/i.test(firstText(activity, ['description']) || '')) {
+        dividendStmt.run(
+          uuidv4(),
+          activityId,
+          firstText(activity, ['accountId', 'account_id']),
+          firstText(activity, ['occurredAt', 'date']),
+          symbol,
+          amountValue(activity?.amount),
+          firstText(activity, ['currency']) || 'CAD',
+          firstText(activity, ['description']),
+          JSON.stringify(activity),
+          syncedAt,
+        );
+      }
+    }
+
+    for (const dividend of payload.dividends || []) {
+      const activityId = firstText(dividend, ['canonicalId', 'id', 'activity_id']) || uuidv4();
+      dividendStmt.run(
+        uuidv4(),
+        activityId,
+        firstText(dividend, ['accountId', 'account_id']),
+        firstText(dividend, ['occurredAt', 'date']),
+        firstText(dividend, ['ticker', 'symbol', 'securitySymbol']),
+        amountValue(dividend?.amount),
+        firstText(dividend, ['currency']) || 'CAD',
+        firstText(dividend, ['description']),
+        JSON.stringify(dividend),
+        syncedAt,
+      );
+    }
+
+    for (const point of payload.netWorth || []) {
+      const snapshotDate = firstText(point, ['date', 'snapshot_date']);
+      if (!snapshotDate) continue;
+      netWorthStmt.run(
+        uuidv4(),
+        firstText(point, ['accountId', 'account_id']),
+        snapshotDate,
+        amountValue(point?.netLiquidationValueV2) ?? amountValue(point?.netLiquidationValue) ?? amountValue(point?.value),
+        amountValue(point?.netDepositsV2) ?? amountValue(point?.netDeposits),
+        firstText(point, ['currency']) || 'CAD',
+        JSON.stringify(point),
+        syncedAt,
+      );
+    }
+
+    database.prepare(`
+      INSERT INTO wealthsimple_sync_state (id, status, message, last_synced_at, raw_data)
+      VALUES ('default', 'success', ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        message = excluded.message,
+        last_synced_at = excluded.last_synced_at,
+        raw_data = excluded.raw_data
+    `).run(payload.message || 'Wealthsimple sync completed.', syncedAt, JSON.stringify(payload));
+  });
+
+  transaction();
+}
+
+export function saveWealthsimpleSyncError(message: string, raw?: unknown) {
+  return getDb().prepare(`
+    INSERT INTO wealthsimple_sync_state (id, status, message, last_synced_at, raw_data)
+    VALUES ('default', 'error', ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      status = excluded.status,
+      message = excluded.message,
+      last_synced_at = excluded.last_synced_at,
+      raw_data = excluded.raw_data
+  `).run(message, Date.now(), raw ? JSON.stringify(raw) : null);
+}
+
+export function getWealthsimpleSummary() {
+  const database = getDb();
+  const accounts = database.prepare('SELECT * FROM wealthsimple_accounts ORDER BY name ASC').all();
+  const holdings = getPortfolioHoldings();
+  const dividends = database.prepare('SELECT * FROM wealthsimple_dividends ORDER BY occurred_at DESC LIMIT 100').all();
+  const netWorth = database.prepare('SELECT * FROM wealthsimple_net_worth ORDER BY snapshot_date DESC LIMIT 180').all();
+  const syncState = database.prepare("SELECT * FROM wealthsimple_sync_state WHERE id = 'default'").get() || null;
+  return { accounts, holdings, dividends, netWorth, syncState };
+}
+
+export interface SpendingCategory {
+  id: string;
+  category_name: string;
+  emoji: string;
+  keywords: string;
+  monthly_budget: number | null;
+  color: string;
+  expense_kind: 'fixed' | 'discretionary';
+  is_essential: number;
+  is_active: number;
+}
+
+export interface SpendingTransaction {
+  id: string;
+  account_type: 'credit_card' | 'chequing';
+  transaction_date: string;
+  post_date: string | null;
+  type: string;
+  description: string;
+  amount: number;
+  currency: string;
+  category: string | null;
+  merchant: string | null;
+  raw_data: string | null;
+  source_file: string | null;
+  created_at: number;
+}
+
+const DEFAULT_CATEGORIES: Omit<SpendingCategory, 'id'>[] = [
+  { category_name: '餐饮', emoji: '🍜', keywords: JSON.stringify(['RESTAURANT', 'BISTRO', 'BURRITO', 'SUSHI', 'RAMEN', 'COFFEE', 'STARBUCKS', 'TIM HORTON', 'MCDONALD', 'KFC', 'PIZZA', 'TAO BISTRO', 'FAT BASTARD', 'FOOD', 'CAFE', 'BAKERY', 'DINING']), monthly_budget: null, color: '#ea580c', expense_kind: 'discretionary', is_essential: 0, is_active: 1 },
+  { category_name: '购物', emoji: '🛍️', keywords: JSON.stringify(['AMAZON', 'AMZN', 'WALMART', 'COSTCO', 'SHOP', 'MALL', 'STORE', 'TARGET']), monthly_budget: null, color: '#2563eb', expense_kind: 'discretionary', is_essential: 0, is_active: 1 },
+  { category_name: '交通', emoji: '🚗', keywords: JSON.stringify(['GAS', 'SHELL', 'ESSO', 'PETRO', 'UBER', 'TRANSIT', 'PARKING', 'PARKADE', 'TOLL', 'ENBRIDGE']), monthly_budget: null, color: '#0891b2', expense_kind: 'fixed', is_essential: 1, is_active: 1 },
+  { category_name: '住房', emoji: '🏠', keywords: JSON.stringify(['HYDRO', 'TORONTO HYDRO', 'RENT', 'MORTGAGE', 'PROPERTY TAX']), monthly_budget: null, color: '#7c3aed', expense_kind: 'fixed', is_essential: 1, is_active: 1 },
+  { category_name: '宠物', emoji: '🐾', keywords: JSON.stringify(['PET VALU', 'PETSMART', 'VET', 'GROOM', 'PET']), monthly_budget: null, color: '#059669', expense_kind: 'discretionary', is_essential: 0, is_active: 1 },
+  { category_name: '娱乐', emoji: '🎮', keywords: JSON.stringify(['NETFLIX', 'SPOTIFY', 'DISNEY', 'GAME', 'CINEMA', 'THEATRE']), monthly_budget: null, color: '#ca8a04', expense_kind: 'discretionary', is_essential: 0, is_active: 1 },
+  { category_name: '旅行', emoji: '✈️', keywords: JSON.stringify(['AIRBNB', 'HOTEL', 'AIRLINE', 'FLIGHT', 'EXPEDIA', 'BOOKING']), monthly_budget: null, color: '#0f766e', expense_kind: 'discretionary', is_essential: 0, is_active: 1 },
+  { category_name: '医疗', emoji: '💊', keywords: JSON.stringify(['PHARMACY', 'DRUG', 'CLINIC', 'DENTAL', 'DOCTOR', 'HOSPITAL', 'SHOPPERS']), monthly_budget: null, color: '#dc2626', expense_kind: 'fixed', is_essential: 1, is_active: 1 },
+  { category_name: '订阅', emoji: '📋', keywords: JSON.stringify(['SUBSCRIPTION', 'MEMBERSHIP', 'PATREON', 'ONEDRIVE', 'ICLOUD']), monthly_budget: null, color: '#475569', expense_kind: 'discretionary', is_essential: 0, is_active: 1 },
+  { category_name: '转账', emoji: '💰', keywords: JSON.stringify(['TRANSFER', 'EFT', 'DEPOSIT', 'PAYMENT']), monthly_budget: null, color: '#9333ea', expense_kind: 'fixed', is_essential: 1, is_active: 1 },
+  { category_name: '其他', emoji: '📦', keywords: JSON.stringify([]), monthly_budget: null, color: '#64748b', expense_kind: 'discretionary', is_essential: 0, is_active: 1 },
+];
+
+export function seedDefaultCategories() {
+  const database = getDb();
+  const existing = database.prepare('SELECT COUNT(*) as count FROM spending_categories').get() as { count: number };
+  if (existing.count > 0) return;
+
+  const stmt = database.prepare(`
+    INSERT INTO spending_categories (id, category_name, emoji, keywords, monthly_budget, color, expense_kind, is_essential, is_active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const cat of DEFAULT_CATEGORIES) {
+    stmt.run(uuidv4(), cat.category_name, cat.emoji, cat.keywords, cat.monthly_budget, cat.color, cat.expense_kind, cat.is_essential, cat.is_active);
+  }
+}
+
+export function getSpendingCategories(): SpendingCategory[] {
+  return getDb()
+    .prepare('SELECT * FROM spending_categories ORDER BY is_active DESC, category_name ASC')
+    .all() as SpendingCategory[];
+}
+
+export function upsertSpendingCategory(cat: {
+  id?: string;
+  category_name: string;
+  emoji: string;
+  keywords: string;
+  monthly_budget?: number | null;
+  color: string;
+  expense_kind?: 'fixed' | 'discretionary';
+  is_essential?: number;
+  is_active?: number;
+}) {
+  const id = cat.id || uuidv4();
+  getDb().prepare(`
+    INSERT INTO spending_categories (id, category_name, emoji, keywords, monthly_budget, color, expense_kind, is_essential, is_active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      category_name = excluded.category_name,
+      emoji = excluded.emoji,
+      keywords = excluded.keywords,
+      monthly_budget = excluded.monthly_budget,
+      color = excluded.color,
+      expense_kind = excluded.expense_kind,
+      is_essential = excluded.is_essential,
+      is_active = excluded.is_active
+  `).run(
+    id,
+    cat.category_name,
+    cat.emoji,
+    cat.keywords,
+    cat.monthly_budget ?? null,
+    cat.color,
+    cat.expense_kind || 'discretionary',
+    cat.is_essential ?? (cat.expense_kind === 'fixed' ? 1 : 0),
+    cat.is_active ?? 1,
+  );
+  return id;
+}
+
+export function deleteSpendingCategory(id: string) {
+  return getDb().prepare('DELETE FROM spending_categories WHERE id = ?').run(id);
+}
+
+export function saveSpendingTransaction(tx: Omit<SpendingTransaction, 'created_at'>) {
+  const now = Date.now();
+  return getDb().prepare(`
+    INSERT INTO spending_transactions (id, account_type, transaction_date, post_date, type, description, amount, currency, category, merchant, raw_data, source_file, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(tx.id, tx.account_type, tx.transaction_date, tx.post_date, tx.type, tx.description, tx.amount, tx.currency, tx.category, tx.merchant, tx.raw_data, tx.source_file, now);
+}
+
+export function getSpendingTransactions(filter: { month?: string; account_type?: string; category?: string; page?: number; limit?: number } = {}): { transactions: SpendingTransaction[]; total: number } {
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (filter.month) {
+    conditions.push('transaction_date LIKE ?');
+    params.push(`${filter.month}%`);
+  }
+  if (filter.account_type) {
+    conditions.push('account_type = ?');
+    params.push(filter.account_type);
+  }
+  if (filter.category) {
+    conditions.push('category = ?');
+    params.push(filter.category);
+  }
+
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const total = (getDb().prepare(`SELECT COUNT(*) as count FROM spending_transactions ${where}`).get(...params) as { count: number }).count;
+  const page = filter.page || 1;
+  const limit = filter.limit || 50;
+  const offset = (page - 1) * limit;
+  const transactions = getDb()
+    .prepare(`SELECT * FROM spending_transactions ${where} ORDER BY transaction_date DESC LIMIT ? OFFSET ?`)
+    .all(...params, limit, offset) as SpendingTransaction[];
+
+  return { transactions, total };
+}
+
+const monthKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+
+export function getSpendingAnalysis(month?: string): {
+  totalSpending: number;
+  byCategory: Array<{ category: string; emoji: string; amount: number; count: number; percentage: number; budget: number | null; budgetUsed: number | null; budgetStatus: 'none' | 'ok' | 'warning' | 'over'; expenseKind: 'fixed' | 'discretionary'; isEssential: number }>;
+  monthlyTrend: Array<{ month: string; total: number; previousYearTotal: number }>;
+  topMerchants: Array<{ merchant: string; amount: number; count: number; category: string | null }>;
+  vsPreviousMonth: { change: number; percentage: number } | null;
+  yearOverYear: { lastYearMonth: string; current: number; previous: number; change: number; percentage: number } | null;
+  fixedVsDiscretionary: Array<{ expenseKind: 'fixed' | 'discretionary'; amount: number; percentage: number }>;
+  savingsSuggestions: Array<{ merchant: string; category: string | null; amount: number; count: number; reason: string }>;
+} {
+  const database = getDb();
+  const targetMonth = month || new Date().toISOString().slice(0, 7);
+  const [year, oneBasedMonth] = targetMonth.split('-').map(Number);
+  const prevMonth = monthKey(new Date(year, oneBasedMonth - 2, 1));
+  const lastYearMonth = monthKey(new Date(year - 1, oneBasedMonth - 1, 1));
+
+  const monthTotal = (ym: string) => (database.prepare(
+    'SELECT COALESCE(SUM(ABS(amount)), 0) as total FROM spending_transactions WHERE transaction_date LIKE ?',
+  ).get(`${ym}%`) as { total: number }).total;
+
+  const currentTotal = monthTotal(targetMonth);
+  const previousTotal = monthTotal(prevMonth);
+  const lastYearTotal = monthTotal(lastYearMonth);
+
+  const byCategory = database.prepare(`
+    SELECT
+      COALESCE(st.category, '其他') as category,
+      COALESCE(sc.emoji, '📦') as emoji,
+      COALESCE(SUM(ABS(st.amount)), 0) as amount,
+      COUNT(*) as count,
+      sc.monthly_budget as budget,
+      COALESCE(sc.expense_kind, 'discretionary') as expenseKind,
+      COALESCE(sc.is_essential, CASE WHEN sc.expense_kind = 'fixed' THEN 1 ELSE 0 END) as isEssential
+    FROM spending_transactions st
+    LEFT JOIN spending_categories sc ON st.category = sc.category_name
+    WHERE st.transaction_date LIKE ?
+    GROUP BY COALESCE(st.category, '其他')
+    ORDER BY amount DESC
+  `).all(`${targetMonth}%`) as Array<{ category: string; emoji: string; amount: number; count: number; budget: number | null; expenseKind: 'fixed' | 'discretionary'; isEssential: number }>;
+
+  const totalForPercentage = currentTotal || 1;
+  const byCategoryWithStatus = byCategory.map((item) => {
+    const budgetUsed = item.budget && item.budget > 0 ? Math.round((item.amount / item.budget) * 100) : null;
+    const budgetStatus = !budgetUsed ? 'none' : budgetUsed >= 100 ? 'over' : budgetUsed >= 80 ? 'warning' : 'ok';
+    return {
+      ...item,
+      percentage: Math.round((item.amount / totalForPercentage) * 100),
+      budgetUsed,
+      budgetStatus: budgetStatus as 'none' | 'ok' | 'warning' | 'over',
+    };
+  });
+
+  const trendData: Array<{ month: string; total: number; previousYearTotal: number }> = [];
+  for (let i = 11; i >= 0; i--) {
+    const date = new Date(year, oneBasedMonth - 1 - i, 1);
+    const ym = monthKey(date);
+    const previousYearMonth = monthKey(new Date(date.getFullYear() - 1, date.getMonth(), 1));
+    trendData.push({ month: ym, total: monthTotal(ym), previousYearTotal: monthTotal(previousYearMonth) });
+  }
+
+  const topMerchants = database.prepare(`
+    SELECT merchant, SUM(ABS(amount)) as amount, COUNT(*) as count, category
+    FROM spending_transactions
+    WHERE merchant IS NOT NULL AND transaction_date LIKE ?
+    GROUP BY merchant
+    ORDER BY amount DESC
+    LIMIT 20
+  `).all(`${targetMonth}%`) as Array<{ merchant: string; amount: number; count: number; category: string | null }>;
+
+  const fixedVsDiscretionaryRaw = database.prepare(`
+    SELECT COALESCE(sc.expense_kind, 'discretionary') as expenseKind, SUM(ABS(st.amount)) as amount
+    FROM spending_transactions st
+    LEFT JOIN spending_categories sc ON st.category = sc.category_name
+    WHERE st.transaction_date LIKE ?
+    GROUP BY COALESCE(sc.expense_kind, 'discretionary')
+  `).all(`${targetMonth}%`) as Array<{ expenseKind: 'fixed' | 'discretionary'; amount: number }>;
+
+  const fixedVsDiscretionary = fixedVsDiscretionaryRaw.map((item) => ({
+    ...item,
+    percentage: Math.round((item.amount / totalForPercentage) * 100),
+  }));
+
+  const savingsSuggestions = database.prepare(`
+    SELECT
+      merchant,
+      category,
+      SUM(ABS(amount)) as amount,
+      COUNT(*) as count
+    FROM spending_transactions
+    WHERE merchant IS NOT NULL
+      AND transaction_date LIKE ?
+      AND (
+        UPPER(COALESCE(category, '')) IN ('餐饮', '娱乐', '订阅', '购物')
+        OR UPPER(merchant) LIKE '%COFFEE%'
+        OR UPPER(merchant) LIKE '%STARBUCKS%'
+        OR UPPER(merchant) LIKE '%TIM HORTON%'
+        OR UPPER(merchant) LIKE '%NETFLIX%'
+        OR UPPER(merchant) LIKE '%SPOTIFY%'
+      )
+    GROUP BY merchant
+    HAVING count >= 2 OR amount >= 50
+    ORDER BY amount DESC
+    LIMIT 8
+  `).all(`${targetMonth}%`) as Array<{ merchant: string; category: string | null; amount: number; count: number }>;
+
+  return {
+    totalSpending: currentTotal,
+    byCategory: byCategoryWithStatus,
+    monthlyTrend: trendData,
+    topMerchants,
+    vsPreviousMonth: previousTotal > 0 ? {
+      change: currentTotal - previousTotal,
+      percentage: Math.round(((currentTotal - previousTotal) / previousTotal) * 100),
+    } : null,
+    yearOverYear: lastYearTotal > 0 ? {
+      lastYearMonth,
+      current: currentTotal,
+      previous: lastYearTotal,
+      change: currentTotal - lastYearTotal,
+      percentage: Math.round(((currentTotal - lastYearTotal) / lastYearTotal) * 100),
+    } : null,
+    fixedVsDiscretionary,
+    savingsSuggestions: savingsSuggestions.map((item) => ({
+      ...item,
+      reason: item.count >= 4 ? 'Frequent recurring discretionary spend' : 'High discretionary spend this month',
+    })),
+  };
+}
+
+export function clearSpendingTransactions() {
+  return getDb().prepare('DELETE FROM spending_transactions').run();
 }
