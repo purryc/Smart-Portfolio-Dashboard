@@ -1,0 +1,84 @@
+{
+  "name": "dividend-dashboard",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "build:server": "esbuild server.ts --platform=node --format=cjs --packages=external --outfile=build/server.cjs",
+    "desktop": "electron .",
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "dist:portable": "npm run build && npm run build:server && electron-builder --win portable",
+    "dist:unpacked": "npm run build && npm run build:server && electron-builder --win dir",
+    "start": "tsx server.ts",
+    "preview": "vite preview",
+    "lint": "tsc --noEmit"
+  },
+  "build": {
+    "appId": "com.local.dividenddashboard",
+    "productName": "Dividend Dashboard",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "build/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "verifyUpdateCodeSignature": false,
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "@google/genai": "^1.29.0",
+    "@tailwindcss/vite": "^4.1.14",
+    "@vitejs/plugin-react": "^5.0.4",
+    "better-sqlite3": "^12.4.1",
+    "chokidar": "^3.6.0",
+    "clsx": "^2.1.1",
+    "cookie-session": "^2.1.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-session": "^1.17.3",
+    "googleapis": "^118.0.0",
+    "lucide-react": "^0.394.0",
+    "pdfjs-dist": "^4.0.379",
+    "recharts": "^2.10.0",
+    "uuid": "^9.0.0"
+  },
+    "tailwind-merge": "^3.5.0",
+    "uuid": "^9.0.0",
+    "vite": "^6.2.0"
+  },
+  "devDependencies": {
+    "@types/cookie-session": "^2.0.49",
+    "@types/express": "^4.17.25",
+    "@types/node": "^22.14.0",
+    "@types/papaparse": "^5.5.2",
+    "autoprefixer": "^10.4.21",
+    "electron": "^37.4.0",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.10",
+    "tailwindcss": "^4.1.14",
+    "tsx": "^4.21.0",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.0"
+  }
+}

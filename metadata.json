@@ -1,0 +1,5 @@
+{
+  "name": "Dividend Dashboard",
+  "description": "Upload investment account CSV statements to track and visualize dividend income in CAD and USD.",
+  "requestFramePermissions": []
+}
