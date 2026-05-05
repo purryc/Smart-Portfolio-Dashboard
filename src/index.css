@@ -1,1 +1,84 @@
 @import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background: #0f172a;
+}
+
+.dashboard-dark {
+  --dd-bg: #0f172a;
+  --dd-card: #1e293b;
+  --dd-card-strong: #0f172a;
+  --dd-border: #334155;
+  --dd-text: #e2e8f0;
+  --dd-muted: #94a3b8;
+  --dd-accent: #38bdf8;
+}
+
+.dashboard-dark .bg-white,
+.dashboard-dark .bg-slate-50,
+.dashboard-dark .bg-slate-100,
+.dashboard-dark .bg-white\/70,
+.dashboard-dark .bg-white\/90 {
+  background-color: var(--dd-card) !important;
+}
+
+.dashboard-dark .bg-slate-900,
+.dashboard-dark .bg-slate-950 {
+  background-color: var(--dd-card-strong) !important;
+}
+
+.dashboard-dark .border-slate-100,
+.dashboard-dark .border-slate-200,
+.dashboard-dark .border-slate-200\/80,
+.dashboard-dark .border-slate-300,
+.dashboard-dark .border-slate-700 {
+  border-color: var(--dd-border) !important;
+}
+
+.dashboard-dark .text-slate-950,
+.dashboard-dark .text-slate-900,
+.dashboard-dark .text-slate-800,
+.dashboard-dark .text-slate-700,
+.dashboard-dark .text-slate-600 {
+  color: var(--dd-text) !important;
+}
+
+.dashboard-dark .text-slate-500,
+.dashboard-dark .text-slate-400 {
+  color: var(--dd-muted) !important;
+}
+
+.dashboard-dark input,
+.dashboard-dark textarea,
+.dashboard-dark select {
+  background-color: #0f172a !important;
+  border-color: var(--dd-border) !important;
+  color: var(--dd-text) !important;
+}
+
+.dashboard-dark input::placeholder,
+.dashboard-dark textarea::placeholder {
+  color: #64748b !important;
+}
+
+.dashboard-dark table thead {
+  background-color: #0f172a !important;
+}
+
+.dashboard-dark table tbody tr:hover {
+  background-color: #273449 !important;
+}
+
+.dashboard-dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
+.dashboard-dark .divide-slate-200 > :not([hidden]) ~ :not([hidden]) {
+  border-color: var(--dd-border) !important;
+}
+
+.dashboard-dark .shadow-sm {
+  box-shadow: 0 18px 50px rgba(2, 6, 23, 0.18) !important;
+}

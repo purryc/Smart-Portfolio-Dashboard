@@ -492,6 +492,50 @@ const buildPortfolioSummary = () => {
   };
 };
 
+const buildMonthlyDividendSummary = () => {
+  const summary = getWealthsimpleSummary() as {
+    dividends: Array<{ occurred_at?: string | null; amount: number | null; currency: string | null }>;
+  };
+  const rows = new Map<string, { month: string; cadTotal: number; usdTotal: number; totalCad: number; count: number }>();
+  const add = (month: string, amount: number, currency: string | null | undefined, fxRate = 1.35) => {
+    if (!month) return;
+    const current = rows.get(month) || { month, cadTotal: 0, usdTotal: 0, totalCad: 0, count: 0 };
+    if ((currency || 'CAD').toUpperCase() === 'USD') {
+      current.usdTotal += amount;
+      current.totalCad += amount * fxRate;
+    } else {
+      current.cadTotal += amount;
+      current.totalCad += amount;
+    }
+    current.count += 1;
+    rows.set(month, current);
+  };
+
+  for (const dividend of summary.dividends || []) {
+    const amount = Number(dividend.amount || 0);
+    if (!amount || !dividend.occurred_at) continue;
+    add(String(dividend.occurred_at).slice(0, 7), amount, dividend.currency);
+  }
+
+  if (!rows.size) {
+    const holdings = getPortfolioHoldings();
+    for (const event of getAllDividendEvents()) {
+      const amount = holdingQuantity(holdings, event.ticker) * Number(event.amount || 0);
+      if (!amount) continue;
+      add(String(event.payment_date || event.ex_dividend_date).slice(0, 7), amount, event.currency);
+    }
+  }
+
+  return Array.from(rows.values())
+    .map((item) => ({
+      ...item,
+      cadTotal: Math.round(item.cadTotal * 100) / 100,
+      usdTotal: Math.round(item.usdTotal * 100) / 100,
+      totalCad: Math.round(item.totalCad * 100) / 100,
+    }))
+    .sort((a, b) => a.month.localeCompare(b.month));
+};
+
 const macroSignals = () => {
   const key = `analysis:macro-signals:${portfolioTickers().join('|')}`;
   return getCached(key, 30 * 60 * 1000, async () => Promise.all([
@@ -1166,6 +1210,15 @@ app.get('/api/portfolio/summary', (req, res) => {
   } catch (error) {
     console.error('Error building portfolio summary:', error);
     res.status(500).json({ error: 'Failed to build portfolio summary.' });
+  }
+});
+
+app.get('/api/dividend/monthly', (req, res) => {
+  try {
+    res.json({ monthly: buildMonthlyDividendSummary() });
+  } catch (error) {
+    console.error('Error building monthly dividend summary:', error);
+    res.status(500).json({ error: 'Failed to build monthly dividend summary.' });
   }
 });
 
