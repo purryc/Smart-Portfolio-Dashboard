@@ -3,8 +3,9 @@ import AllocationPanel from './AllocationPanel';
 import BfiPanel from './BfiPanel';
 import CoveredCallNavPanel from './CoveredCallNavPanel';
 import DividendWindowPanel from './DividendWindowPanel';
-import FileWatcherConfig from './FileWatcherConfig';
 import MacroPanel from './MacroPanel';
+import QuantEconomyPanel from './QuantEconomyPanel';
+import SettingsPanel from './SettingsPanel';
 import SpendingDashboard from './SpendingDashboard';
 import TradeScheduleManager from './TradeScheduleManager';
 import WealthsimplePanel from './WealthsimplePanel';
@@ -22,7 +23,6 @@ export default function Dashboard() {
   const [exchangeRate, setExchangeRate] = useState(1.35);
   const [isFetchingRate, setIsFetchingRate] = useState(false);
   const [isCalendarAuthed, setIsCalendarAuthed] = useState(false);
-  const [v2Preview, setV2Preview] = useState(false);
 
   useEffect(() => {
     const onHashChange = () => setViewMode(hashToView());
@@ -70,21 +70,20 @@ export default function Dashboard() {
       activeView={viewMode}
       exchangeRate={exchangeRate}
       isFetchingRate={isFetchingRate}
-      v2Preview={v2Preview}
       onExchangeRateChange={setExchangeRate}
       onNavigate={navigate}
-      onToggleV2Preview={() => setV2Preview((value) => !value)}
     >
       {viewMode === 'dashboard' && <HomeDashboard exchangeRate={exchangeRate} />}
-      {viewMode === 'bfi' && <BfiPanel useV2={v2Preview} />}
+      {viewMode === 'quant' && <QuantEconomyPanel />}
+      {viewMode === 'bfi' && <BfiPanel useV2 />}
       {viewMode === 'macro' && <MacroPanel />}
       {viewMode === 'cc-nav' && <CoveredCallNavPanel />}
       {viewMode === 'windows' && <DividendWindowPanel />}
       {viewMode === 'spending' && <SpendingDashboard />}
       {viewMode === 'wealthsimple' && <WealthsimplePanel />}
-      {viewMode === 'allocation' && <AllocationPanel useV2={v2Preview} />}
+      {viewMode === 'allocation' && <AllocationPanel useV2 />}
       {viewMode === 'schedules' && <TradeScheduleManager isCalendarAuthed={isCalendarAuthed} />}
-      {viewMode === 'watcher' && <FileWatcherConfig />}
+      {(viewMode === 'settings' || viewMode === 'watcher') && <SettingsPanel />}
     </AppLayout>
   );
 }

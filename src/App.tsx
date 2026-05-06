@@ -4,7 +4,12 @@
  */
 
 import Dashboard from './components/Dashboard';
+import { LanguageProvider } from './i18n';
 
 export default function App() {
-  return <Dashboard />;
+  return (
+    <LanguageProvider>
+      <Dashboard />
+    </LanguageProvider>
+  );
 }

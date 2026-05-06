@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, CheckCircle2, Lock, RefreshCw, ShieldCheck, Users, Wallet } from 'lucide-react';
+import { AlertCircle, CheckCircle2, RefreshCw, Users, Wallet } from 'lucide-react';
 import InfoTip from './InfoTip';
 
 interface Holding {
@@ -42,7 +42,6 @@ export default function WealthsimplePanel() {
   const [isLoading, setIsLoading] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [message, setMessage] = useState('');
-  const [form, setForm] = useState({ owner: 'me', username: '', password: '', otp: '' });
 
   const fetchSummary = useCallback(async () => {
     setIsLoading(true);
@@ -58,23 +57,6 @@ export default function WealthsimplePanel() {
   useEffect(() => {
     void fetchSummary();
   }, [fetchSummary]);
-
-  const login = async () => {
-    setMessage('');
-    const response = await fetch('/api/wealthsimple/connect', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(form),
-    });
-    const data = await response.json();
-    if (!response.ok) {
-      setMessage(data.error || 'Login failed.');
-      return;
-    }
-    setMessage(data.message || 'Login successful.');
-    setForm({ ...form, password: '', otp: '' });
-    void fetchSummary();
-  };
 
   const sync = async () => {
     setIsSyncing(true);
@@ -211,42 +193,7 @@ export default function WealthsimplePanel() {
         ))}
       </section>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[360px_1fr]">
-        <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="rounded-2xl bg-slate-100 p-3 text-slate-700">
-              <ShieldCheck className="h-5 w-5" />
-            </div>
-            <div>
-              <h3 className="text-lg font-semibold text-slate-950">Login Owner</h3>
-              <p className="text-sm text-slate-500">Log in once for each Wealthsimple profile.</p>
-            </div>
-          </div>
-          <div className="mt-5 space-y-3">
-            <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1">
-              {['me', 'spouse'].map((owner) => (
-                <button
-                  key={owner}
-                  onClick={() => setForm({ ...form, owner })}
-                  className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${form.owner === owner ? 'bg-white text-slate-950 shadow-sm' : 'text-slate-500 hover:text-slate-900'}`}
-                >
-                  {ownerLabel(owner)}
-                </button>
-              ))}
-            </div>
-            <input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} placeholder="Email" className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100" />
-            <input value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} type="password" placeholder="Password" className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100" />
-            <input value={form.otp} onChange={(event) => setForm({ ...form, otp: event.target.value })} placeholder="TOTP code" className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100" />
-            <button onClick={() => void login()} className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-800">
-              <Lock className="h-4 w-4" />
-              Save Session
-            </button>
-          </div>
-          <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600">
-            Session tokens are stored separately per owner in app data, not git.
-          </div>
-        </div>
-
+      <div className="grid grid-cols-1 gap-6">
         <div className="rounded-3xl border border-slate-200 bg-white shadow-sm">
           <div className="border-b border-slate-200 px-6 py-5">
             <h3 className="text-lg font-semibold text-slate-950">Portfolio Holdings</h3>

@@ -10,7 +10,14 @@ interface PortfolioSummary {
   totalMarketValue?: number;
   monthlyDividendEstimate?: number;
   targetProgress?: number;
+  dividendProjection?: {
+    source?: string;
+    holdingsCount?: number;
+    dividendPayers?: number;
+    monthlyCad?: number;
+  };
   holdings?: unknown[];
+  accounts?: unknown[];
   netWorth?: Array<{ snapshot_date: string; net_liquidation_value: number | null; net_deposits?: number | null }>;
   syncState?: { message?: string | null; last_synced_at?: number | null } | null;
 }
@@ -49,9 +56,9 @@ const monthShort = (value: string) => {
 
 const layerLabel = (layer: PortfolioLayer) => {
   const labels: Record<number, string> = {
-    1: 'ETF core',
+    1: 'ETF / Self-directed core',
     2: 'Direct indexing',
-    3: 'Managed strategies',
+    3: 'Managed / private credit',
     4: 'Crypto',
   };
   return labels[layer.layer] || layer.label;
@@ -61,6 +68,7 @@ export default function HomeDashboard({ exchangeRate }: HomeDashboardProps) {
   const [summary, setSummary] = useState<PortfolioSummary | null>(null);
   const [layers, setLayers] = useState<PortfolioLayer[]>([]);
   const [monthly, setMonthly] = useState<MonthlyDividend[]>([]);
+  const [dividendNeedsSync, setDividendNeedsSync] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -85,6 +93,7 @@ export default function HomeDashboard({ exchangeRate }: HomeDashboardProps) {
         setSummary(summaryData);
         setLayers(Array.isArray(layersData.layers) ? layersData.layers : []);
         setMonthly(Array.isArray(monthlyData.monthly) ? monthlyData.monthly : []);
+        setDividendNeedsSync(Boolean(monthlyData.needsSync));
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load home dashboard.');
       } finally {
@@ -94,10 +103,15 @@ export default function HomeDashboard({ exchangeRate }: HomeDashboardProps) {
     void run();
   }, []);
 
-  const latestMonthly = monthly[monthly.length - 1]?.totalCad || summary?.monthlyDividendEstimate || 0;
+  const actualLatestMonthly = monthly[monthly.length - 1]?.totalCad || 0;
+  const projectedMonthly = Number(summary?.monthlyDividendEstimate || 0);
+  const projectionDetail = summary?.dividendProjection?.source === 'yahoo+current_holdings'
+    ? `Yahoo Finance x ${summary.dividendProjection.dividendPayers || 0}/${summary.dividendProjection.holdingsCount || 0} current holdings`
+    : 'Yahoo Finance x current holdings';
+  const hasDividendHistory = monthly.length > 0;
   const previousYearMonth = monthly.length > 12 ? monthly[monthly.length - 13]?.totalCad || 0 : 0;
-  const yoyChange = latestMonthly - previousYearMonth;
-  const targetProgress = Math.min(100, Math.max(0, summary?.targetProgress ?? (latestMonthly / MONTHLY_TARGET) * 100));
+  const yoyChange = actualLatestMonthly - previousYearMonth;
+  const targetProgress = Math.min(100, Math.max(0, (projectedMonthly / MONTHLY_TARGET) * 100));
   const trendData = monthly.slice(-12).map((item) => ({ ...item, label: monthShort(item.month) }));
   const layerChartData = useMemo(
     () => layers.map((layer) => ({ name: `L${layer.layer}`, label: layerLabel(layer), value: layer.total_value, pct: layer.pct_of_portfolio, count: layer.count })),
@@ -126,8 +140,8 @@ export default function HomeDashboard({ exchangeRate }: HomeDashboardProps) {
   return (
     <div className="space-y-6">
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <MetricCard icon={Wallet} label="Net Worth" value={money(summary?.totalMarketValue || 0)} detail={`${summary?.holdings?.length || 0} synced holdings`} />
-        <MetricCard icon={DollarSign} label="Monthly Dividend Income" value={money(latestMonthly)} detail="Latest monthly run rate" />
+        <MetricCard icon={Wallet} label="Net Worth" value={money(summary?.totalMarketValue || 0)} detail={`${summary?.accounts?.length || 0} accounts · ${summary?.holdings?.length || 0} holdings`} />
+        <MetricCard icon={DollarSign} label="Projected Monthly Dividend" value={money(projectedMonthly)} detail={projectionDetail} />
         <MetricCard icon={TrendingUp} label="YoY $ Change" value={`${yoyChange >= 0 ? '+' : ''}${money(yoyChange)}`} detail={previousYearMonth ? 'Compared with same month last year' : 'Needs 13 months of dividend history'} tone={yoyChange >= 0 ? 'positive' : 'negative'} />
         <div className="rounded-lg border border-slate-700 bg-slate-800 p-5">
           <div className="flex items-start justify-between gap-3">
@@ -184,15 +198,21 @@ export default function HomeDashboard({ exchangeRate }: HomeDashboardProps) {
             <p className="text-sm text-slate-400">Totals shown in CAD using USD/CAD {exchangeRate.toFixed(4)}</p>
           </div>
           <div className="h-80">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={trendData} margin={{ top: 8, right: 20, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#334155" />
-                <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#94a3b8' }} />
-                <YAxis axisLine={false} tickLine={false} tick={{ fill: '#94a3b8' }} />
-                <Tooltip formatter={(value: number) => money(value)} cursor={{ fill: '#1e293b' }} contentStyle={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 8, color: '#e2e8f0' }} />
-                <Bar dataKey="totalCad" name="Total CAD" fill="#38bdf8" radius={[5, 5, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+            {trendData.length ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={trendData} margin={{ top: 8, right: 20, left: 0, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#334155" />
+                  <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#94a3b8' }} />
+                  <YAxis axisLine={false} tickLine={false} tick={{ fill: '#94a3b8' }} />
+                  <Tooltip formatter={(value: number) => money(value)} cursor={{ fill: '#1e293b' }} contentStyle={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 8, color: '#e2e8f0' }} />
+                  <Bar dataKey="totalCad" name="Actual received CAD" fill="#38bdf8" radius={[5, 5, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="flex h-full items-center justify-center rounded-lg border border-slate-700 bg-slate-900 p-6 text-center text-sm leading-6 text-slate-400">
+                No actual received dividend history yet. Import local investment statements or sync Wealthsimple; Dividend Windows forecasts are not counted here.
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -206,7 +226,7 @@ export default function HomeDashboard({ exchangeRate }: HomeDashboardProps) {
           </div>
         </div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <Insight title="Income Pace" body={`${money(latestMonthly)} monthly income is ${Math.round(targetProgress)}% of the ${money(MONTHLY_TARGET)} target.`} />
+          <Insight title="Dividend Target" body={`${money(projectedMonthly)} projected monthly dividend income is ${Math.round(targetProgress)}% of the ${money(MONTHLY_TARGET)} target. Actual received dividend history is ${hasDividendHistory ? `${money(actualLatestMonthly)} latest month` : dividendNeedsSync ? 'waiting for local statements or Wealthsimple sync' : 'empty'}.`} />
           <Insight title="Portfolio Shape" body={layers.length ? `${layers[0]?.pct_of_portfolio || 0}% of capital is in ${layers[0]?.label || 'Layer 1'}.` : 'Sync holdings to populate layer analysis.'} />
           <Insight title="Sync State" body={summary?.syncState?.message || 'Connect Wealthsimple and import dividend data to expand the overview.'} />
         </div>

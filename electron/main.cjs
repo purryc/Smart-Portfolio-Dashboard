@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const http = require('http');
@@ -135,6 +135,7 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       nativeWindowOpen: true,
+      preload: path.join(__dirname, 'preload.cjs'),
     },
   });
 
@@ -182,6 +183,15 @@ async function bootstrap() {
 }
 
 app.on('ready', bootstrap);
+
+ipcMain.handle('dialog:select-folder', async () => {
+  const result = await dialog.showOpenDialog(mainWindow || undefined, {
+    title: 'Select statement folder',
+    properties: ['openDirectory'],
+  });
+  if (result.canceled) return null;
+  return result.filePaths[0] || null;
+});
 
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {

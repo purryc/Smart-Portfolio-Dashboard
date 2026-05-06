@@ -1,6 +1,7 @@
 export type ViewMode =
   | 'dashboard'
   | 'bfi'
+  | 'quant'
   | 'macro'
   | 'cc-nav'
   | 'windows'
@@ -8,13 +9,15 @@ export type ViewMode =
   | 'wealthsimple'
   | 'allocation'
   | 'schedules'
-  | 'watcher';
+  | 'watcher'
+  | 'settings';
 
 export const DEFAULT_VIEW: ViewMode = 'dashboard';
 
 export const VIEW_LABELS: Record<ViewMode, string> = {
   dashboard: 'Home',
   bfi: 'BFI Scores',
+  quant: 'Quant Economy',
   macro: 'Macro Signals',
   'cc-nav': 'NAV Analysis',
   windows: 'Dividend Windows',
@@ -23,6 +26,7 @@ export const VIEW_LABELS: Record<ViewMode, string> = {
   allocation: 'Allocation',
   schedules: 'Trade Plans',
   watcher: 'Auto Import',
+  settings: 'Settings',
 };
 
 export const isViewMode = (value: string): value is ViewMode => value in VIEW_LABELS;

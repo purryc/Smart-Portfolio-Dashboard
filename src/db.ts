@@ -4,6 +4,8 @@ import os from 'os';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
+const DEFAULT_USD_TO_CAD = Number(process.env.DEFAULT_USD_TO_CAD || 1.360999);
+
 const getDbPath = () => {
   if (process.env.DIVIDEND_DB_PATH) {
     const explicitDir = path.dirname(process.env.DIVIDEND_DB_PATH);
@@ -270,14 +272,35 @@ export function initializeDb() {
     CREATE TABLE IF NOT EXISTS spending_transactions (
       id TEXT PRIMARY KEY,
       account_type TEXT NOT NULL CHECK (account_type IN ('credit_card', 'chequing')),
+      account_source TEXT DEFAULT 'unknown',
+      source_kind TEXT DEFAULT 'unknown',
       transaction_date TEXT NOT NULL,
       post_date TEXT,
       type TEXT,
       description TEXT NOT NULL,
+      normalized_description TEXT DEFAULT '',
       amount REAL NOT NULL,
       currency TEXT DEFAULT 'CAD',
       category TEXT,
       merchant TEXT,
+      raw_data TEXT,
+      source_file TEXT,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS income_transactions (
+      id TEXT PRIMARY KEY,
+      account_type TEXT NOT NULL DEFAULT 'chequing',
+      account_source TEXT DEFAULT 'unknown',
+      source_kind TEXT DEFAULT 'unknown',
+      transaction_date TEXT NOT NULL,
+      type TEXT,
+      description TEXT NOT NULL,
+      normalized_description TEXT DEFAULT '',
+      amount REAL NOT NULL,
+      currency TEXT DEFAULT 'CAD',
+      income_category TEXT,
+      include_default INTEGER DEFAULT 1,
       raw_data TEXT,
       source_file TEXT,
       created_at INTEGER NOT NULL
@@ -363,6 +386,12 @@ export function initializeDb() {
   ensureColumn(db, 'wealthsimple_dividends', 'owner', "TEXT DEFAULT 'me'");
   ensureColumn(db, 'wealthsimple_net_worth', 'owner', "TEXT DEFAULT 'me'");
   ensureColumn(db, 'spending_transactions', 'transfer_flag', 'INTEGER DEFAULT 0');
+  ensureColumn(db, 'spending_transactions', 'account_source', "TEXT DEFAULT 'unknown'");
+  ensureColumn(db, 'spending_transactions', 'source_kind', "TEXT DEFAULT 'unknown'");
+  ensureColumn(db, 'spending_transactions', 'normalized_description', "TEXT DEFAULT ''");
+  ensureColumn(db, 'income_transactions', 'account_source', "TEXT DEFAULT 'unknown'");
+  ensureColumn(db, 'income_transactions', 'source_kind', "TEXT DEFAULT 'unknown'");
+  ensureColumn(db, 'income_transactions', 'normalized_description', "TEXT DEFAULT ''");
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_dividend_ticker ON dividend_events(ticker);
@@ -378,7 +407,11 @@ export function initializeDb() {
     CREATE INDEX IF NOT EXISTS idx_spending_date ON spending_transactions(transaction_date);
     CREATE INDEX IF NOT EXISTS idx_spending_category ON spending_transactions(category);
     CREATE INDEX IF NOT EXISTS idx_spending_account ON spending_transactions(account_type);
+    CREATE INDEX IF NOT EXISTS idx_spending_account_source ON spending_transactions(account_source);
     CREATE INDEX IF NOT EXISTS idx_spending_transfer ON spending_transactions(transfer_flag);
+    CREATE INDEX IF NOT EXISTS idx_income_date ON income_transactions(transaction_date);
+    CREATE INDEX IF NOT EXISTS idx_income_category ON income_transactions(income_category);
+    CREATE INDEX IF NOT EXISTS idx_income_account_source ON income_transactions(account_source);
     CREATE INDEX IF NOT EXISTS idx_macro_signal_type ON macro_signals(signal_type);
     CREATE INDEX IF NOT EXISTS idx_bfi_updated_at ON bfi_scores(updated_at);
     CREATE INDEX IF NOT EXISTS idx_dividend_windows_ticker ON dividend_windows(ticker);
@@ -877,11 +910,78 @@ export function saveWealthsimpleSyncError(message: string, raw?: unknown, owner 
   `).run(syncId, message, Date.now(), raw ? JSON.stringify(raw) : null);
 }
 
+export interface ActualDividendRow {
+  id: string;
+  activity_id: string | null;
+  owner: string;
+  account_id: string | null;
+  occurred_at: string | null;
+  ticker: string | null;
+  amount: number | null;
+  currency: string | null;
+  description: string | null;
+  raw_data: string | null;
+  synced_at: number;
+}
+
+export function saveActualDividend(dividend: {
+  id: string;
+  activity_id: string;
+  owner?: string;
+  account_id?: string | null;
+  occurred_at: string;
+  ticker?: string | null;
+  amount: number;
+  currency?: string | null;
+  description?: string | null;
+  raw_data?: string | null;
+}) {
+  const owner = ownerValue(dividend.owner);
+  const existing = getDb().prepare('SELECT activity_id FROM wealthsimple_dividends WHERE activity_id = ? LIMIT 1').get(dividend.activity_id);
+  if (existing) return { changes: 0 };
+  return getDb().prepare(`
+    INSERT INTO wealthsimple_dividends (id, activity_id, owner, account_id, occurred_at, ticker, amount, currency, description, raw_data, synced_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(activity_id) DO UPDATE SET
+      owner = excluded.owner,
+      account_id = excluded.account_id,
+      occurred_at = excluded.occurred_at,
+      ticker = excluded.ticker,
+      amount = excluded.amount,
+      currency = excluded.currency,
+      description = excluded.description,
+      raw_data = excluded.raw_data,
+      synced_at = excluded.synced_at
+  `).run(
+    dividend.id,
+    dividend.activity_id,
+    owner,
+    dividend.account_id ?? null,
+    dividend.occurred_at,
+    dividend.ticker ?? null,
+    dividend.amount,
+    dividend.currency || 'CAD',
+    dividend.description ?? null,
+    dividend.raw_data ?? null,
+    Date.now(),
+  );
+}
+
+export function clearStatementDividends() {
+  return getDb().prepare("DELETE FROM wealthsimple_dividends WHERE activity_id LIKE 'statement:%'").run();
+}
+
+export function getActualDividendRows(): ActualDividendRow[] {
+  return getDb()
+    .prepare('SELECT * FROM wealthsimple_dividends ORDER BY occurred_at ASC, ticker ASC')
+    .all() as ActualDividendRow[];
+}
+
 export function getWealthsimpleSummary() {
   const database = getDb();
   const accounts = database.prepare('SELECT * FROM wealthsimple_accounts ORDER BY owner ASC, name ASC').all();
   const holdings = portfolioVisibleHoldings(getPortfolioHoldings());
-  const dividends = database.prepare('SELECT * FROM wealthsimple_dividends ORDER BY occurred_at DESC LIMIT 100').all();
+  const dividends = database.prepare('SELECT * FROM wealthsimple_dividends ORDER BY occurred_at DESC LIMIT 1000').all();
   const netWorth = database.prepare('SELECT * FROM wealthsimple_net_worth ORDER BY snapshot_date DESC LIMIT 180').all();
   const syncStates = database.prepare("SELECT * FROM wealthsimple_sync_state WHERE id IN ('me', 'spouse') ORDER BY id ASC").all();
   const syncState = database.prepare("SELECT * FROM wealthsimple_sync_state WHERE id = 'me'").get() || syncStates[0] || null;
@@ -903,10 +1003,13 @@ export interface SpendingCategory {
 export interface SpendingTransaction {
   id: string;
   account_type: 'credit_card' | 'chequing';
+  account_source: string;
+  source_kind: string;
   transaction_date: string;
   post_date: string | null;
   type: string;
   description: string;
+  normalized_description: string;
   amount: number;
   currency: string;
   category: string | null;
@@ -916,6 +1019,35 @@ export interface SpendingTransaction {
   transfer_flag: number;
   created_at: number;
 }
+
+export interface IncomeTransaction {
+  id: string;
+  account_type: 'chequing';
+  account_source: string;
+  source_kind: string;
+  transaction_date: string;
+  type: string;
+  description: string;
+  normalized_description: string;
+  amount: number;
+  currency: string;
+  income_category: string | null;
+  include_default: number;
+  raw_data: string | null;
+  source_file: string | null;
+  created_at: number;
+}
+
+const ACCOUNT_SOURCE_LABELS: Record<string, string> = {
+  td_visa_6670: 'TD Visa 6670',
+  wealthsimple_credit_card: 'Wealthsimple Credit Card',
+  wealthsimple_chequing: 'Wealthsimple Chequing',
+  td_chequing_1328: 'TD Chequing 1328',
+  dividend_actual: 'Actual Stock Dividends',
+  unknown: 'Unknown account',
+};
+
+const accountSourceLabel = (source: string | null | undefined) => ACCOUNT_SOURCE_LABELS[source || 'unknown'] || source || 'Unknown account';
 
 const DEFAULT_CATEGORIES: Omit<SpendingCategory, 'id'>[] = [
   { category_name: '餐饮', emoji: '🍜', keywords: JSON.stringify(['RESTAURANT', 'BISTRO', 'BURRITO', 'SUSHI', 'RAMEN', 'COFFEE', 'STARBUCKS', 'TIM HORTON', 'MCDONALD', 'KFC', 'PIZZA', 'TAO BISTRO', 'FAT BASTARD', 'FOOD', 'CAFE', 'BAKERY', 'DINING']), monthly_budget: null, color: '#ea580c', expense_kind: 'discretionary', is_essential: 0, is_active: 1 },
@@ -1134,11 +1266,135 @@ export function upsertTargetAllocation(target: TargetAllocationRow) {
 }
 
 export function saveSpendingTransaction(tx: Omit<SpendingTransaction, 'created_at'>) {
+  const existing = getDb().prepare(`
+    SELECT id FROM spending_transactions
+    WHERE account_type = ?
+      AND account_source = ?
+      AND transaction_date = ?
+      AND COALESCE(post_date, '') = COALESCE(?, '')
+      AND type = ?
+      AND normalized_description = ?
+      AND amount = ?
+      AND currency = ?
+    LIMIT 1
+  `).get(tx.account_type, tx.account_source || 'unknown', tx.transaction_date, tx.post_date, tx.type, tx.normalized_description || tx.description, tx.amount, tx.currency);
+  if (existing) return { changes: 0 };
+
   const now = Date.now();
   return getDb().prepare(`
-    INSERT INTO spending_transactions (id, account_type, transaction_date, post_date, type, description, amount, currency, category, merchant, raw_data, source_file, transfer_flag, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(tx.id, tx.account_type, tx.transaction_date, tx.post_date, tx.type, tx.description, tx.amount, tx.currency, tx.category, tx.merchant, tx.raw_data, tx.source_file, tx.transfer_flag || 0, now);
+    INSERT OR IGNORE INTO spending_transactions (
+      id, account_type, account_source, source_kind, transaction_date, post_date, type, description, normalized_description,
+      amount, currency, category, merchant, raw_data, source_file, transfer_flag, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    tx.id,
+    tx.account_type,
+    tx.account_source || 'unknown',
+    tx.source_kind || 'unknown',
+    tx.transaction_date,
+    tx.post_date,
+    tx.type,
+    tx.description,
+    tx.normalized_description || tx.description,
+    tx.amount,
+    tx.currency,
+    tx.category,
+    tx.merchant,
+    tx.raw_data,
+    tx.source_file,
+    tx.transfer_flag || 0,
+    now,
+  );
+}
+
+export function dedupeSpendingTransactions() {
+  return getDb().prepare(`
+    DELETE FROM spending_transactions
+    WHERE rowid NOT IN (
+      SELECT MIN(rowid)
+      FROM spending_transactions
+      GROUP BY
+        account_type,
+        account_source,
+        transaction_date,
+        COALESCE(post_date, ''),
+        type,
+        normalized_description,
+        amount,
+        currency
+    )
+  `).run();
+}
+
+export function saveIncomeTransaction(tx: Omit<IncomeTransaction, 'created_at'>) {
+  const existing = getDb().prepare(`
+    SELECT id FROM income_transactions
+    WHERE account_type = ?
+      AND account_source = ?
+      AND transaction_date = ?
+      AND type = ?
+      AND normalized_description = ?
+      AND amount = ?
+      AND currency = ?
+    LIMIT 1
+  `).get(tx.account_type, tx.account_source || 'unknown', tx.transaction_date, tx.type, tx.normalized_description || tx.description, tx.amount, tx.currency);
+  if (existing) return { changes: 0 };
+
+  return getDb().prepare(`
+    INSERT OR IGNORE INTO income_transactions (
+      id, account_type, account_source, source_kind, transaction_date, type, description, normalized_description,
+      amount, currency, income_category, include_default, raw_data, source_file, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    tx.id,
+    tx.account_type,
+    tx.account_source || 'unknown',
+    tx.source_kind || 'unknown',
+    tx.transaction_date,
+    tx.type,
+    tx.description,
+    tx.normalized_description || tx.description,
+    tx.amount,
+    tx.currency,
+    tx.income_category,
+    tx.include_default,
+    tx.raw_data,
+    tx.source_file,
+    Date.now(),
+  );
+}
+
+export function dedupeIncomeTransactions() {
+  return getDb().prepare(`
+    DELETE FROM income_transactions
+    WHERE rowid NOT IN (
+      SELECT MIN(rowid)
+      FROM income_transactions
+      GROUP BY
+        account_type,
+        account_source,
+        transaction_date,
+        type,
+        normalized_description,
+        amount,
+        currency
+    )
+  `).run();
+}
+
+export function getSpendingAvailableMonths(): string[] {
+  return (getDb().prepare(`
+    SELECT DISTINCT substr(transaction_date, 1, 7) as month
+    FROM spending_transactions
+    WHERE COALESCE(transfer_flag, 0) = 0
+      AND transaction_date IS NOT NULL
+      AND transaction_date != ''
+    ORDER BY month ASC
+  `).all() as Array<{ month: string }>)
+    .map((row) => row.month)
+    .filter(Boolean);
 }
 
 export function getSpendingTransactions(filter: { month?: string; account_type?: string; category?: string; page?: number; limit?: number } = {}): { transactions: SpendingTransaction[]; total: number } {
@@ -1200,24 +1456,45 @@ export function reclassifySpendingTransaction(id: string, category: string, tran
 const monthKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 
 export function getSpendingAnalysis(month?: string): {
+  selectedMonth: string;
+  availableMonths: string[];
+  latestMonthWithData: string | null;
   totalSpending: number;
   byCategory: Array<{ category: string; emoji: string; amount: number; count: number; percentage: number; budget: number | null; budgetUsed: number | null; budgetStatus: 'none' | 'ok' | 'warning' | 'over'; expenseKind: 'fixed' | 'discretionary'; isEssential: number }>;
-  monthlyTrend: Array<{ month: string; total: number; previousYearTotal: number }>;
+  monthlyTrend: Array<{
+    month: string;
+    total: number;
+    tdVisa: number;
+    wealthsimpleCreditCard: number;
+    wealthsimpleChequing: number;
+    tdChequing: number;
+    otherAccounts: number;
+    accountBreakdown: Array<{ accountSource: string; label: string; amount: number }>;
+    previousYearTotal: number;
+  }>;
+  accountTotals: Array<{ accountSource: string; label: string; amount: number; percentage: number }>;
   topMerchants: Array<{ merchant: string; amount: number; count: number; category: string | null }>;
   vsPreviousMonth: { change: number; percentage: number } | null;
   yearOverYear: { lastYearMonth: string; current: number; previous: number; change: number; percentage: number } | null;
   fixedVsDiscretionary: Array<{ expenseKind: 'fixed' | 'discretionary'; amount: number; percentage: number }>;
   savingsSuggestions: Array<{ merchant: string; category: string | null; amount: number; count: number; reason: string }>;
 } {
+  dedupeSpendingTransactions();
   const database = getDb();
-  const targetMonth = month || new Date().toISOString().slice(0, 7);
+  const availableMonths = getSpendingAvailableMonths();
+  const latestMonthWithData = availableMonths[availableMonths.length - 1] || null;
+  const targetMonth = month || latestMonthWithData || new Date().toISOString().slice(0, 7);
   const [year, oneBasedMonth] = targetMonth.split('-').map(Number);
   const prevMonth = monthKey(new Date(year, oneBasedMonth - 2, 1));
   const lastYearMonth = monthKey(new Date(year - 1, oneBasedMonth - 1, 1));
 
-  const monthTotal = (ym: string) => (database.prepare(
-    'SELECT COALESCE(SUM(ABS(amount)), 0) as total FROM spending_transactions WHERE transaction_date LIKE ? AND COALESCE(transfer_flag, 0) = 0',
-  ).get(`${ym}%`) as { total: number }).total;
+  const monthTotal = (ym: string, accountSource?: string) => {
+    const accountClause = accountSource ? ' AND account_source = ?' : '';
+    const params = accountSource ? [`${ym}%`, accountSource] : [`${ym}%`];
+    return (database.prepare(
+      `SELECT COALESCE(SUM(ABS(amount)), 0) as total FROM spending_transactions WHERE transaction_date LIKE ? AND COALESCE(transfer_flag, 0) = 0${accountClause}`,
+    ).get(...params) as { total: number }).total;
+  };
 
   const currentTotal = monthTotal(targetMonth);
   const previousTotal = monthTotal(prevMonth);
@@ -1251,13 +1528,70 @@ export function getSpendingAnalysis(month?: string): {
     };
   });
 
-  const trendData: Array<{ month: string; total: number; previousYearTotal: number }> = [];
+  const accountSources = ['td_visa_6670', 'wealthsimple_credit_card', 'wealthsimple_chequing', 'td_chequing_1328'];
+  const accountSourceSet = new Set(accountSources);
+  const accountTotal = (ym: string, source: string) => monthTotal(ym, source);
+  const otherAccountTotal = (ym: string) => (database.prepare(`
+    SELECT COALESCE(SUM(ABS(amount)), 0) as total
+    FROM spending_transactions
+    WHERE transaction_date LIKE ?
+      AND COALESCE(transfer_flag, 0) = 0
+      AND COALESCE(account_source, 'unknown') NOT IN (${accountSources.map(() => '?').join(', ')})
+  `).get(`${ym}%`, ...accountSources) as { total: number }).total;
+
+  const trendData: Array<{
+    month: string;
+    total: number;
+    tdVisa: number;
+    wealthsimpleCreditCard: number;
+    wealthsimpleChequing: number;
+    tdChequing: number;
+    otherAccounts: number;
+    accountBreakdown: Array<{ accountSource: string; label: string; amount: number }>;
+    previousYearTotal: number;
+  }> = [];
   for (let i = 11; i >= 0; i--) {
     const date = new Date(year, oneBasedMonth - 1 - i, 1);
     const ym = monthKey(date);
     const previousYearMonth = monthKey(new Date(date.getFullYear() - 1, date.getMonth(), 1));
-    trendData.push({ month: ym, total: monthTotal(ym), previousYearTotal: monthTotal(previousYearMonth) });
+    const tdVisa = accountTotal(ym, 'td_visa_6670');
+    const wealthsimpleCreditCard = accountTotal(ym, 'wealthsimple_credit_card');
+    const wealthsimpleChequing = accountTotal(ym, 'wealthsimple_chequing');
+    const tdChequing = accountTotal(ym, 'td_chequing_1328');
+    const otherAccounts = otherAccountTotal(ym);
+    const accountBreakdown = [
+      { accountSource: 'td_visa_6670', label: accountSourceLabel('td_visa_6670'), amount: tdVisa },
+      { accountSource: 'wealthsimple_credit_card', label: accountSourceLabel('wealthsimple_credit_card'), amount: wealthsimpleCreditCard },
+      { accountSource: 'wealthsimple_chequing', label: accountSourceLabel('wealthsimple_chequing'), amount: wealthsimpleChequing },
+      { accountSource: 'td_chequing_1328', label: accountSourceLabel('td_chequing_1328'), amount: tdChequing },
+      { accountSource: 'other', label: 'Other accounts', amount: otherAccounts },
+    ].filter((item) => item.amount > 0);
+    trendData.push({
+      month: ym,
+      total: tdVisa + wealthsimpleCreditCard + wealthsimpleChequing + tdChequing + otherAccounts,
+      tdVisa,
+      wealthsimpleCreditCard,
+      wealthsimpleChequing,
+      tdChequing,
+      otherAccounts,
+      accountBreakdown,
+      previousYearTotal: monthTotal(previousYearMonth),
+    });
   }
+
+  const accountTotalsRaw = database.prepare(`
+    SELECT COALESCE(account_source, 'unknown') as accountSource, COALESCE(SUM(ABS(amount)), 0) as amount
+    FROM spending_transactions
+    WHERE transaction_date LIKE ? AND COALESCE(transfer_flag, 0) = 0
+    GROUP BY COALESCE(account_source, 'unknown')
+    ORDER BY amount DESC
+  `).all(`${targetMonth}%`) as Array<{ accountSource: string; amount: number }>;
+  const accountTotals = accountTotalsRaw.map((item) => ({
+    accountSource: item.accountSource,
+    label: accountSourceLabel(item.accountSource),
+    amount: Math.round(Number(item.amount || 0) * 100) / 100,
+    percentage: currentTotal > 0 ? Math.round((Number(item.amount || 0) / currentTotal) * 100) : 0,
+  }));
 
   const topMerchants = database.prepare(`
     SELECT merchant, SUM(ABS(amount)) as amount, COUNT(*) as count, category
@@ -1306,9 +1640,13 @@ export function getSpendingAnalysis(month?: string): {
   `).all(`${targetMonth}%`) as Array<{ merchant: string; category: string | null; amount: number; count: number }>;
 
   return {
+    selectedMonth: targetMonth,
+    availableMonths,
+    latestMonthWithData,
     totalSpending: currentTotal,
     byCategory: byCategoryWithStatus,
     monthlyTrend: trendData,
+    accountTotals,
     topMerchants,
     vsPreviousMonth: previousTotal > 0 ? {
       change: currentTotal - previousTotal,
@@ -1329,6 +1667,137 @@ export function getSpendingAnalysis(month?: string): {
   };
 }
 
+export function getIncomeAnalysis(month?: string, includeDividends = false): {
+  month: string;
+  includeDividends: boolean;
+  totalIncome: number;
+  dividendTotal: number;
+  rows: Array<{
+    id: string;
+    date: string;
+    source: string;
+    accountSource: string;
+    accountLabel: string;
+    sourceFile: string | null;
+    type: string;
+    category: string;
+    amount: number;
+    currency: string;
+    included: boolean;
+  }>;
+  byCategory: Array<{ category: string; amount: number; count: number }>;
+  byChannel: Array<{ channel: string; amount: number; count: number }>;
+  byAccount: Array<{ accountSource: string; label: string; amount: number; count: number }>;
+} {
+  dedupeIncomeTransactions();
+  const database = getDb();
+  const availableMonths = [
+    ...new Set([
+      ...getSpendingAvailableMonths(),
+      ...(database.prepare(`
+        SELECT DISTINCT substr(transaction_date, 1, 7) as month
+        FROM income_transactions
+        WHERE transaction_date IS NOT NULL AND transaction_date != ''
+        ORDER BY month ASC
+      `).all() as Array<{ month: string }>).map((row) => row.month).filter(Boolean),
+    ]),
+  ].sort();
+  const targetMonth = month || availableMonths[availableMonths.length - 1] || new Date().toISOString().slice(0, 7);
+
+  const baseRows = database.prepare(`
+    SELECT *
+    FROM income_transactions
+    WHERE transaction_date LIKE ?
+    ORDER BY transaction_date DESC, amount DESC
+  `).all(`${targetMonth}%`) as IncomeTransaction[];
+
+  const rows = baseRows.map((row) => ({
+    id: row.id,
+    date: row.transaction_date,
+    source: row.description,
+    accountSource: row.account_source || 'unknown',
+    accountLabel: accountSourceLabel(row.account_source),
+    sourceFile: row.source_file,
+    type: row.type,
+    category: row.income_category || 'Other income',
+    amount: Number(row.amount || 0),
+    currency: row.currency || 'CAD',
+    included: true,
+  }));
+
+  let dividendTotal = 0;
+  if (includeDividends) {
+    const dividendRows = database.prepare(`
+      SELECT id, occurred_at, ticker, amount, currency, description, raw_data
+      FROM wealthsimple_dividends
+      WHERE occurred_at LIKE ?
+      ORDER BY occurred_at DESC
+    `).all(`${targetMonth}%`) as Array<{ id: string; occurred_at: string | null; ticker: string | null; amount: number | null; currency: string | null; description: string | null; raw_data: string | null }>;
+    for (const dividend of dividendRows) {
+      const amount = Number(dividend.amount || 0);
+      if (!amount || !dividend.occurred_at) continue;
+      let fxRate = DEFAULT_USD_TO_CAD;
+      try {
+        const raw = dividend.raw_data ? JSON.parse(dividend.raw_data) as { fxRate?: number } : null;
+        if (raw && Number(raw.fxRate) > 0) fxRate = Number(raw.fxRate);
+      } catch {
+        fxRate = DEFAULT_USD_TO_CAD;
+      }
+      const cadAmount = (dividend.currency || 'CAD').toUpperCase() === 'USD' ? amount * fxRate : amount;
+      dividendTotal += cadAmount;
+      rows.push({
+        id: `dividend:${dividend.id}`,
+        date: dividend.occurred_at,
+        source: dividend.ticker || dividend.description || 'Dividend',
+        accountSource: 'dividend_actual',
+        accountLabel: accountSourceLabel('dividend_actual'),
+        sourceFile: 'wealthsimple_dividends',
+        type: 'DIVIDEND',
+        category: 'Stock dividends',
+        amount: Math.round(cadAmount * 100) / 100,
+        currency: 'CAD',
+        included: true,
+      });
+    }
+  }
+
+  const includedRows = rows.filter((row) => row.included);
+  const byCategoryMap = new Map<string, { category: string; amount: number; count: number }>();
+  const byAccountMap = new Map<string, { accountSource: string; label: string; amount: number; count: number }>();
+  for (const row of includedRows) {
+    const current = byCategoryMap.get(row.category) || { category: row.category, amount: 0, count: 0 };
+    current.amount += row.amount;
+    current.count += 1;
+    byCategoryMap.set(row.category, current);
+
+    const account = byAccountMap.get(row.accountSource) || { accountSource: row.accountSource, label: row.accountLabel, amount: 0, count: 0 };
+    account.amount += row.amount;
+    account.count += 1;
+    byAccountMap.set(row.accountSource, account);
+  }
+
+  const byCategory = Array.from(byCategoryMap.values())
+    .map((item) => ({ ...item, amount: Math.round(item.amount * 100) / 100 }))
+    .sort((a, b) => b.amount - a.amount);
+
+  return {
+    month: targetMonth,
+    includeDividends,
+    totalIncome: Math.round(includedRows.reduce((sum, row) => sum + row.amount, 0) * 100) / 100,
+    dividendTotal: Math.round(dividendTotal * 100) / 100,
+    rows,
+    byCategory,
+    byChannel: byCategory.map((item) => ({ channel: item.category, amount: item.amount, count: item.count })),
+    byAccount: Array.from(byAccountMap.values())
+      .map((item) => ({ ...item, amount: Math.round(item.amount * 100) / 100 }))
+      .sort((a, b) => b.amount - a.amount),
+  };
+}
+
 export function clearSpendingTransactions() {
   return getDb().prepare('DELETE FROM spending_transactions').run();
+}
+
+export function clearIncomeTransactions() {
+  return getDb().prepare('DELETE FROM income_transactions').run();
 }

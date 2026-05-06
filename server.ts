@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
+import { createHash } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import {
   initializeDb,
@@ -22,11 +23,16 @@ import {
   upsertSpendingCategory,
   deleteSpendingCategory,
   saveSpendingTransaction,
+  saveIncomeTransaction,
+  dedupeSpendingTransactions,
+  dedupeIncomeTransactions,
   getSpendingTransactions,
   getSpendingAnalysis,
+  getIncomeAnalysis,
   getSpendingCategoryDetail,
   reclassifySpendingTransaction,
   clearSpendingTransactions,
+  clearIncomeTransactions,
   getPortfolioHoldings,
   getMacroSignals,
   upsertMacroSignal,
@@ -39,10 +45,13 @@ import {
   getWealthsimpleSummary,
   saveWealthsimpleSnapshot,
   saveWealthsimpleSyncError,
+  saveActualDividend,
+  clearStatementDividends,
+  getActualDividendRows,
 } from './src/db';
-import { fetchDividendFromYahoo, fetchDividendsForTickers } from './src/yahoo-finance';
+import { fetchDividendFromYahoo, fetchDividendsForTickers, fetchYahooDividendHistory } from './src/yahoo-finance';
 import { createTradeCalendarEvent, deleteTradeCalendarEvent } from './src/google-calendar';
-import { startFileWatcher, stopFileWatcher, getWatcherStatus, manualScanFolder } from './src/file-watcher';
+import { startFileWatcher, stopFileWatcher, getWatcherStatus, manualScanFolder, updateWatchPaths } from './src/file-watcher';
 import { categorizeTransaction, extractMerchant, isExpense, invalidateCache as invalidateCategorizerCache } from './src/spending-categorizer';
 import { calculateBfiForTicker, calculateBfiScores, calculateBfiScoresV2, bfiScoreToRow } from './src/engine/bfi-calculator';
 import { defaultMacroSignals, MACRO_FACTORS, MATRIX_TICKERS } from './src/engine/macro-matrix';
@@ -63,7 +72,7 @@ import { DrawdownCircuitBreakerRule } from './src/engine/v2/risk/rules/drawdown.
 import { TaxLossHarvestingRule } from './src/engine/v2/risk/rules/tlh.ts';
 import { TargetRebalanceExecution } from './src/engine/v2/execution/target-rebalance.ts';
 import { toLegacyAllocation } from './src/engine/v2/adapters/allocation.ts';
-import { NavAnalyzer } from './src/engine/v2/analyzers/covered-call-nav.ts';
+import { buildIncomeFundUniverse, NavAnalyzer } from './src/engine/v2/analyzers/covered-call-nav.ts';
 import type { Insight, Slice } from './src/engine/v2/core/slice.ts';
 const envSearchDirs = [
   process.env.APP_ENV_DIR,
@@ -97,6 +106,8 @@ const WEALTHSIMPLE_BRIDGE = [
 ].find((candidate): candidate is string => Boolean(candidate && fs.existsSync(candidate))) || path.join(APP_BASE_DIR, 'scripts', 'wealthsimple_bridge.py');
 const DEFAULT_ANALYSIS_TICKERS = ['XDIV.TO', 'XEI.TO', 'EIT-UN.TO', 'ECHI.TO', 'GOOGL'];
 const WEALTHSIMPLE_OWNERS = ['me', 'spouse'] as const;
+const INVESTMENT_STATEMENT_DIR = process.env.INVESTMENT_STATEMENT_DIR || 'F:/MyFinanceTool/FinanceData/Self Investment account';
+const DEFAULT_USD_TO_CAD = Number(process.env.DEFAULT_USD_TO_CAD || 1.360999);
 type WealthsimpleOwner = typeof WEALTHSIMPLE_OWNERS[number];
 
 const normalizeWealthsimpleOwner = (value: unknown): WealthsimpleOwner => {
@@ -394,6 +405,476 @@ const holdingQuantity = (holdings: ReturnType<typeof getPortfolioHoldings>, tick
   return holding?.shares || 0;
 };
 
+const stableSpendingId = (tx: {
+  account_type: string;
+  account_source?: string | null;
+  transaction_date: string;
+  post_date: string | null;
+  type: string;
+  description: string;
+  normalized_description?: string | null;
+  amount: number;
+  currency: string;
+  source_file: string | null;
+}) => createHash('sha1')
+  .update([
+    tx.account_type,
+    tx.account_source || 'unknown',
+    tx.transaction_date,
+    tx.post_date || '',
+    tx.type,
+    tx.normalized_description || normalizeDescription(tx.description),
+    Number(tx.amount || 0).toFixed(2),
+    tx.currency,
+  ].join('|'))
+  .digest('hex');
+
+const normalizeDescription = (value: string) => value
+  .toUpperCase()
+  .replace(/\b\d{6,}\b/g, '#')
+  .replace(/\*{2,}[A-Z0-9]+/g, '***')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+const roundMoney = (value: number) => Math.round((Number(value) || 0) * 100) / 100;
+
+const amountToCad = (amount: number, currency?: string | null, fxRate = DEFAULT_USD_TO_CAD) => (
+  (currency || 'CAD').toUpperCase() === 'USD' ? amount * fxRate : amount
+);
+
+const parseCsvLine = (line: string) => line
+  .split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)
+  .map((value) => value.replace(/^"|"$/g, '').replace(/""/g, '"').trim());
+
+const collectFilesRecursive = (root: string, matcher: (filePath: string) => boolean): string[] => {
+  if (!fs.existsSync(root)) return [];
+  const files: string[] = [];
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const fullPath = path.join(root, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectFilesRecursive(fullPath, matcher));
+    } else if (entry.isFile() && matcher(fullPath)) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+};
+
+const investmentStatementOwner = (filePath: string) => {
+  const relative = path.relative(INVESTMENT_STATEMENT_DIR, filePath);
+  const ownerSegment = relative.split(path.sep)[0] || 'me';
+  if (/shino|spouse|wife/i.test(ownerSegment)) return 'spouse';
+  if (/ada|me|self/i.test(ownerSegment)) return 'me';
+  return ownerSegment.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'me';
+};
+
+const investmentStatementAccountId = (filePath: string) => {
+  const fileName = path.basename(filePath);
+  const accountId = fileName.match(/transactions-([A-Z0-9]+)-\d{4}-\d{2}-\d{2}/i)?.[1];
+  if (accountId) return accountId.toUpperCase();
+  return fileName.replace(/\.[^.]+$/, '').slice(0, 80);
+};
+
+const investmentStatementTicker = (description: string) => {
+  const ticker = description.match(/^([A-Z][A-Z0-9.\-]*)(?:\s+-|\s*:)/)?.[1];
+  return ticker ? ticker.toUpperCase().replace(/-/g, '.') : null;
+};
+
+const statementFxRate = (description: string) => {
+  const value = Number(description.match(/FX Rate:\s*([0-9.]+)/i)?.[1]);
+  return Number.isFinite(value) && value > 0 ? value : null;
+};
+
+let lastStatementDividendImportAt = 0;
+let lastStatementDividendImportResult: {
+  scannedFiles: number;
+  imported: number;
+  dividendRows: number;
+  skippedFiles: Array<{ file: string; reason: string }>;
+  errors: string[];
+} | null = null;
+
+const loadStatementDividends = (rebuild = false) => {
+  const result = {
+    scannedFiles: 0,
+    imported: 0,
+    dividendRows: 0,
+    skippedFiles: [] as Array<{ file: string; reason: string }>,
+    errors: [] as string[],
+  };
+
+  if (!fs.existsSync(INVESTMENT_STATEMENT_DIR)) {
+    result.skippedFiles.push({ file: INVESTMENT_STATEMENT_DIR, reason: 'Investment statement folder not found' });
+    lastStatementDividendImportAt = Date.now();
+    lastStatementDividendImportResult = result;
+    return result;
+  }
+
+  if (rebuild) {
+    clearStatementDividends();
+  }
+
+  const files = collectFilesRecursive(
+    INVESTMENT_STATEMENT_DIR,
+    (filePath) => /\.csv$/i.test(filePath) && /monthly-statement-transactions/i.test(path.basename(filePath)),
+  );
+
+  for (const filePath of files) {
+    result.scannedFiles += 1;
+    const fileName = path.basename(filePath);
+    try {
+      const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter((line) => line.trim());
+      if (lines.length < 2) {
+        result.skippedFiles.push({ file: fileName, reason: 'Empty statement CSV' });
+        continue;
+      }
+      const header = parseCsvLine(lines[0]).map((item) => item.toLowerCase());
+      const owner = investmentStatementOwner(filePath);
+      const accountId = investmentStatementAccountId(filePath);
+
+      for (const line of lines.slice(1)) {
+        const values = parseCsvLine(line);
+        const row: Record<string, string> = {};
+        header.forEach((key, index) => { row[key] = values[index] || ''; });
+        const transaction = (row.transaction || '').toUpperCase();
+        const description = row.description || '';
+        const amount = Number((row.amount || '0').replace(/[$,\s]/g, ''));
+        const occurredAt = row.date;
+        const currency = (row.currency || 'CAD').toUpperCase();
+        if (transaction !== 'DIV' || !occurredAt || !Number.isFinite(amount) || amount <= 0) continue;
+
+        const ticker = investmentStatementTicker(description);
+        const fxRate = statementFxRate(description);
+        const normalizedDescription = normalizeDescription(description);
+        const activityId = `statement:${stableSpendingId({
+          account_type: 'dividend',
+          account_source: `${owner}:${accountId}`,
+          transaction_date: occurredAt,
+          post_date: null,
+          type: transaction,
+          description,
+          normalized_description: normalizedDescription,
+          amount,
+          currency,
+          source_file: null,
+        })}`;
+        const saveResult = saveActualDividend({
+          id: activityId,
+          activity_id: activityId,
+          owner,
+          account_id: accountId,
+          occurred_at: occurredAt,
+          ticker,
+          amount,
+          currency,
+          description,
+          raw_data: JSON.stringify({
+            source: 'investment_statement',
+            file: fileName,
+            fullPath: filePath,
+            owner,
+            accountId,
+            transaction,
+            fxRate,
+            row,
+          }),
+        });
+        result.imported += saveResult.changes;
+        result.dividendRows += 1;
+      }
+    } catch (error) {
+      result.errors.push(`${fileName}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  lastStatementDividendImportAt = Date.now();
+  lastStatementDividendImportResult = result;
+  return result;
+};
+
+const ensureStatementDividendsLoaded = () => {
+  if (Date.now() - lastStatementDividendImportAt < 5 * 60 * 1000 && lastStatementDividendImportResult) {
+    return lastStatementDividendImportResult;
+  }
+  return loadStatementDividends(false);
+};
+
+const classifyIncome = (type: string, description: string) => {
+  const txType = type.toUpperCase();
+  const text = description.toUpperCase();
+  if (txType === 'INT' || text.includes('INTEREST EARNED')) {
+    return { category: 'Interest', includeDefault: 1 };
+  }
+  if (txType === 'CASHBACK' || text.includes('CASH BACK') || text.includes('CASHBACK')) {
+    return { category: 'Cashback', includeDefault: 1 };
+  }
+  if (text.includes('PAYROLL') || text.includes('SALARY') || text.includes('HUAWEI') || text.includes('DEPOSIT')) {
+    return { category: 'Deposit', includeDefault: 1 };
+  }
+  if (txType === 'TRFIN' || text.includes('TRANSFER IN') || text.includes('TFR-FR')) {
+    return { category: 'Transfer in', includeDefault: 1 };
+  }
+  if (txType === 'P2P_RECEIVED' || text.includes('CASH RECEIVED') || text.includes('E-TRANSFER')) {
+    return { category: 'P2P received', includeDefault: 1 };
+  }
+  if (txType === 'SPEND_REFUND' || text.includes('REFUND')) {
+    return { category: 'Refund', includeDefault: 1 };
+  }
+  if (txType === 'GIVEAWAY' || text.includes('GIVEAWAY')) {
+    return { category: 'Giveaway', includeDefault: 1 };
+  }
+  return { category: 'Other income', includeDefault: 0 };
+};
+
+const median = (values: number[]) => {
+  const sorted = values.filter((value) => Number.isFinite(value) && value > 0).sort((a, b) => a - b);
+  if (!sorted.length) return 30;
+  return sorted[Math.floor(sorted.length / 2)];
+};
+
+const dateDiffDays = (from: string, to: string) => Math.max(1, Math.round((new Date(`${to}T00:00:00`).getTime() - new Date(`${from}T00:00:00`).getTime()) / 86400000));
+
+const buildDividendSyncTickers = () => {
+  const existing = getDividendTickers();
+  if (existing.length) return existing;
+  const { universe } = buildIncomeFundUniverse(getPortfolioHoldings());
+  return universe.map((item) => item.ticker);
+};
+
+const syncDividendEventsForTickers = async (tickers: string[]) => {
+  const holdings = getPortfolioHoldings();
+  const byTicker = new Map(holdings.map((holding) => [holding.ticker.toUpperCase(), holding]));
+  const end = ymd(new Date());
+  const start = ymd(new Date(new Date(`${end}T00:00:00`).setMonth(new Date(`${end}T00:00:00`).getMonth() - 18)));
+  const synced: string[] = [];
+
+  for (const ticker of Array.from(new Set(tickers.map((item) => item.toUpperCase())))) {
+    const holding = byTicker.get(ticker);
+    const yahooTicker = toYahooTicker(ticker, holding?.currency || 'CAD');
+    const history = await fetchYahooDividendHistory(yahooTicker, start, end);
+    if (!history.length) continue;
+
+    for (const event of history) {
+      upsertDividendEvent({
+        id: stableSpendingId({
+          account_type: 'dividend',
+          transaction_date: event.date,
+          post_date: null,
+          type: 'DIVIDEND',
+          description: ticker,
+          amount: event.amount,
+          currency: holding?.currency || 'CAD',
+          source_file: 'yahoo',
+        }),
+        ticker,
+        record_date: addDays(event.date, 1),
+        ex_dividend_date: event.date,
+        payment_date: addDays(event.date, 10),
+        amount: event.amount,
+        currency: holding?.currency || 'CAD',
+      });
+    }
+
+    const gaps = history.slice(1).map((event, index) => dateDiffDays(history[index].date, event.date));
+    const interval = Math.min(120, Math.max(28, median(gaps)));
+    let nextDate = history.at(-1)!.date;
+    while (nextDate <= addDays(end, -7)) nextDate = addDays(nextDate, interval);
+    const lastAmount = history.at(-1)!.amount;
+    upsertDividendEvent({
+      id: stableSpendingId({
+        account_type: 'dividend',
+        transaction_date: nextDate,
+        post_date: null,
+        type: 'DIVIDEND_FORECAST',
+        description: ticker,
+        amount: lastAmount,
+        currency: holding?.currency || 'CAD',
+        source_file: 'yahoo-forecast',
+      }),
+      ticker,
+      record_date: addDays(nextDate, 1),
+      ex_dividend_date: nextDate,
+      payment_date: addDays(nextDate, 10),
+      amount: lastAmount,
+      currency: holding?.currency || 'CAD',
+    });
+    synced.push(ticker);
+  }
+
+  return synced;
+};
+
+type ProjectionHolding = {
+  ticker: string;
+  currency: string;
+  shares: number;
+  marketValue: number;
+};
+
+type DividendProjectionRow = ProjectionHolding & {
+  yahooTicker: string;
+  annualPerShare: number;
+  annualCad: number;
+  monthlyCad: number;
+  frequency: number;
+  eventCount: number;
+  latestDividendDate: string | null;
+  latestDividendAmount: number | null;
+  trailingAnnualPerShare: number;
+  source: 'yahoo' | 'no_yahoo_dividend_history' | 'error';
+  error?: string;
+};
+
+const aggregateProjectionHoldings = (): ProjectionHolding[] => {
+  const byTicker = new Map<string, ProjectionHolding>();
+  for (const holding of portfolioAnalysisHoldings()) {
+    const ticker = String(holding.ticker || '').toUpperCase().replace(/-/g, '.');
+    const shares = Number(holding.shares || 0);
+    if (!ticker || !Number.isFinite(shares) || shares <= 0) continue;
+    const currency = (holding.currency || 'CAD').toUpperCase();
+    const key = `${ticker}|${currency}`;
+    const current = byTicker.get(key) || { ticker, currency, shares: 0, marketValue: 0 };
+    current.shares += shares;
+    current.marketValue += Number((holding as { market_value?: number | null }).market_value || 0);
+    byTicker.set(key, current);
+  }
+  return Array.from(byTicker.values()).sort((a, b) => b.marketValue - a.marketValue || a.ticker.localeCompare(b.ticker));
+};
+
+const dividendFrequency = (history: Array<{ date: string; amount: number }>) => {
+  if (history.length <= 1) return 12;
+  const gaps = history.slice(1).map((event, index) => dateDiffDays(history[index].date, event.date)).filter((gap) => gap > 0);
+  const gap = median(gaps.slice(-8));
+  if (gap <= 10) return 52;
+  if (gap <= 20) return 24;
+  if (gap <= 45) return 12;
+  if (gap <= 75) return 6;
+  if (gap <= 120) return 4;
+  if (gap <= 210) return 2;
+  return 1;
+};
+
+const mapWithLimit = async <T, R>(items: T[], limit: number, mapper: (item: T, index: number) => Promise<R>) => {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await mapper(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+};
+
+const buildDividendProjection = async (refresh = false) => {
+  const holdings = aggregateProjectionHoldings();
+  const signature = holdings.map((holding) => `${holding.ticker}:${holding.currency}:${roundMoney(holding.shares)}`).join('|');
+  const cacheKey = `dividend-projection:${signature}`;
+  if (refresh) responseCache.delete(cacheKey);
+
+  return getCached(cacheKey, 6 * 60 * 60 * 1000, async () => {
+    const end = ymd(new Date());
+    const start = ymd(new Date(new Date(`${end}T00:00:00`).setMonth(new Date(`${end}T00:00:00`).getMonth() - 18)));
+    const trailingStart = addDays(end, -365);
+    const rows = await mapWithLimit(holdings, 6, async (holding): Promise<DividendProjectionRow> => {
+      const yahooTicker = toYahooTicker(holding.ticker, holding.currency);
+      try {
+        const history = await fetchYahooDividendHistory(yahooTicker, start, end);
+        if (!history.length) {
+          return {
+            ...holding,
+            yahooTicker,
+            annualPerShare: 0,
+            annualCad: 0,
+            monthlyCad: 0,
+            frequency: 0,
+            eventCount: 0,
+            latestDividendDate: null,
+            latestDividendAmount: null,
+            trailingAnnualPerShare: 0,
+            source: 'no_yahoo_dividend_history',
+          };
+        }
+
+        for (const event of history) {
+          upsertDividendEvent({
+            id: stableSpendingId({
+              account_type: 'dividend',
+              account_source: 'yahoo',
+              transaction_date: event.date,
+              post_date: null,
+              type: 'DIVIDEND',
+              description: `${holding.ticker}:${event.date}`,
+              amount: event.amount,
+              currency: holding.currency,
+              source_file: null,
+            }),
+            ticker: holding.ticker,
+            record_date: addDays(event.date, 1),
+            ex_dividend_date: event.date,
+            payment_date: addDays(event.date, 10),
+            amount: event.amount,
+            currency: holding.currency,
+          });
+        }
+
+        const frequency = dividendFrequency(history);
+        const trailing = history.filter((event) => event.date >= trailingStart);
+        const sample = (trailing.length ? trailing : history).slice(-Math.max(1, Math.min(frequency || 1, trailing.length || history.length)));
+        const averageDividend = average(sample.map((event) => event.amount));
+        const annualPerShare = averageDividend * frequency;
+        const trailingAnnualPerShare = trailing.reduce((sum, event) => sum + event.amount, 0);
+        const latest = history.at(-1)!;
+        const annualNative = annualPerShare * holding.shares;
+        const annualCad = amountToCad(annualNative, holding.currency);
+
+        return {
+          ...holding,
+          yahooTicker,
+          annualPerShare: roundMoney(annualPerShare),
+          annualCad: roundMoney(annualCad),
+          monthlyCad: roundMoney(annualCad / 12),
+          frequency,
+          eventCount: history.length,
+          latestDividendDate: latest.date,
+          latestDividendAmount: latest.amount,
+          trailingAnnualPerShare: roundMoney(trailingAnnualPerShare),
+          source: 'yahoo',
+        };
+      } catch (error) {
+        return {
+          ...holding,
+          yahooTicker,
+          annualPerShare: 0,
+          annualCad: 0,
+          monthlyCad: 0,
+          frequency: 0,
+          eventCount: 0,
+          latestDividendDate: null,
+          latestDividendAmount: null,
+          trailingAnnualPerShare: 0,
+          source: 'error',
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    });
+
+    const included = rows.filter((row) => row.annualCad > 0);
+    const annualCad = roundMoney(included.reduce((sum, row) => sum + row.annualCad, 0));
+    return {
+      source: 'yahoo+current_holdings',
+      generatedAt: new Date().toISOString(),
+      holdingsCount: holdings.length,
+      dividendPayers: included.length,
+      annualCad,
+      monthlyCad: roundMoney(annualCad / 12),
+      rows,
+    };
+  }, (projection) => projection.holdingsCount === 0 || projection.rows.some((row) => row.source === 'yahoo'));
+};
+
 type StrategyItem = {
   date: string;
   endDate?: string;
@@ -463,27 +944,32 @@ const buildCalendarDays = (monthInput?: string) => {
   return { ...bounds, gridStart, gridEnd, days, items: strategyItems };
 };
 
-const buildPortfolioSummary = () => {
+const buildPortfolioSummary = async (refreshProjection = false) => {
+  ensureStatementDividendsLoaded();
   const summary = getWealthsimpleSummary() as {
     holdings: Array<{ ticker: string; shares: number; cost_basis: number | null; market_value: number | null; currency: string }>;
     dividends: Array<{ ticker: string | null; amount: number | null; currency: string | null }>;
-    accounts: unknown[];
-    netWorth: unknown[];
+    accounts: Array<{ name?: string | null; account_type?: string | null; net_liquidation_value?: number | null; currency?: string | null; owner?: string | null }>;
+    netWorth: Array<{ snapshot_date?: string | null; net_liquidation_value?: number | null; net_deposits?: number | null; currency?: string | null }>;
     syncState: unknown;
   };
   const holdings = summary.holdings || [];
-  const totalMarketValue = holdings.reduce((sum, item) => sum + Number(item.market_value || 0), 0);
-  const annualDividendEstimate = getAllDividendEvents().reduce((sum, event) => {
-    const shares = holdingQuantity(holdings as ReturnType<typeof getPortfolioHoldings>, event.ticker);
-    return sum + shares * event.amount;
-  }, 0);
+  const holdingsMarketValue = holdings.reduce((sum, item) => sum + Number(item.market_value || 0), 0);
+  const accountMarketValue = (summary.accounts || []).reduce((sum, item) => sum + Number(item.net_liquidation_value || 0), 0);
+  const currentNetWorth = (summary.netWorth || [])
+    .filter((item) => item.snapshot_date === 'current')
+    .reduce((sum, item) => sum + Number(item.net_liquidation_value || 0), 0);
+  const totalMarketValue = holdingsMarketValue || accountMarketValue || currentNetWorth;
+  const dividendProjection = await buildDividendProjection(refreshProjection);
+  const annualDividendEstimate = dividendProjection.annualCad;
   return {
     ...summary,
     totalMarketValue,
     annualDividendEstimate,
-    monthlyDividendEstimate: annualDividendEstimate / 12,
+    monthlyDividendEstimate: dividendProjection.monthlyCad,
+    dividendProjection,
     passiveIncomeTarget: 8100,
-    targetProgress: Math.round(((annualDividendEstimate / 12) / 8100) * 1000) / 10,
+    targetProgress: Math.round((dividendProjection.monthlyCad / 8100) * 1000) / 10,
     allocation: holdings.map((item) => ({
       ...item,
       allocationPct: totalMarketValue > 0 ? Math.round((Number(item.market_value || 0) / totalMarketValue) * 1000) / 10 : 0,
@@ -492,10 +978,43 @@ const buildPortfolioSummary = () => {
   };
 };
 
-const buildMonthlyDividendSummary = () => {
+const accountLayer = (account: { name?: string | null; account_type?: string | null }) => {
+  const value = `${account.name || ''} ${account.account_type || ''}`.toLowerCase();
+  if (value.includes('crypto')) return 4;
+  if (value.includes('direct_index') || value.includes('direct indexing')) return 2;
+  if (value.includes('managed') || value.includes('private')) return 3;
+  return 1;
+};
+
+const buildPortfolioLayers = () => {
   const summary = getWealthsimpleSummary() as {
-    dividends: Array<{ occurred_at?: string | null; amount: number | null; currency: string | null }>;
+    accounts?: Array<{ name?: string | null; account_type?: string | null; net_liquidation_value?: number | null }>;
   };
+  const accounts = summary.accounts || [];
+  const totalValue = accounts.reduce((sum, account) => sum + Number(account.net_liquidation_value || 0), 0);
+  const labels: Record<number, string> = {
+    1: 'Public income and ETF core',
+    2: 'Direct indexing',
+    3: 'Managed strategies and private credit',
+    4: 'Crypto',
+  };
+
+  return [1, 2, 3, 4].map((layer) => {
+    const layerAccounts = accounts.filter((account) => accountLayer(account) === layer);
+    const total = layerAccounts.reduce((sum, account) => sum + Number(account.net_liquidation_value || 0), 0);
+    return {
+      layer,
+      label: labels[layer],
+      total_value: Math.round(total * 100) / 100,
+      count: layerAccounts.length,
+      pct_of_portfolio: totalValue > 0 ? Math.round((total / totalValue) * 1000) / 10 : 0,
+    };
+  });
+};
+
+const buildMonthlyDividendSummary = () => {
+  const statementImport = ensureStatementDividendsLoaded();
+  const dividends = getActualDividendRows();
   const rows = new Map<string, { month: string; cadTotal: number; usdTotal: number; totalCad: number; count: number }>();
   const add = (month: string, amount: number, currency: string | null | undefined, fxRate = 1.35) => {
     if (!month) return;
@@ -511,22 +1030,15 @@ const buildMonthlyDividendSummary = () => {
     rows.set(month, current);
   };
 
-  for (const dividend of summary.dividends || []) {
+  for (const dividend of dividends) {
     const amount = Number(dividend.amount || 0);
     if (!amount || !dividend.occurred_at) continue;
-    add(String(dividend.occurred_at).slice(0, 7), amount, dividend.currency);
+    const raw = parseJsonField(dividend.raw_data || '{}') as { fxRate?: number } | string;
+    const fxRate = typeof raw === 'object' && raw !== null && Number(raw.fxRate) > 0 ? Number(raw.fxRate) : DEFAULT_USD_TO_CAD;
+    add(String(dividend.occurred_at).slice(0, 7), amount, dividend.currency, fxRate);
   }
 
-  if (!rows.size) {
-    const holdings = getPortfolioHoldings();
-    for (const event of getAllDividendEvents()) {
-      const amount = holdingQuantity(holdings, event.ticker) * Number(event.amount || 0);
-      if (!amount) continue;
-      add(String(event.payment_date || event.ex_dividend_date).slice(0, 7), amount, event.currency);
-    }
-  }
-
-  return Array.from(rows.values())
+  const monthly = Array.from(rows.values())
     .map((item) => ({
       ...item,
       cadTotal: Math.round(item.cadTotal * 100) / 100,
@@ -534,6 +1046,8 @@ const buildMonthlyDividendSummary = () => {
       totalCad: Math.round(item.totalCad * 100) / 100,
     }))
     .sort((a, b) => a.month.localeCompare(b.month));
+
+  return { monthly, statementImport };
 };
 
 const macroSignals = () => {
@@ -1095,30 +1609,13 @@ app.post('/api/dividends/sync/:ticker', async (req, res) => {
 app.post('/api/dividends/sync-all', async (req, res) => {
   try {
     // 获取所有已有的分红日期表中的 ticker
-    const tickers = getDividendTickers();
+    const tickers = buildDividendSyncTickers();
 
     if (tickers.length === 0) {
-      return res.status(400).json({ error: 'No tickers found in dividend events.' });
+      return res.status(400).json({ error: 'No dividend ETF tickers found in current holdings.' });
     }
 
-    const results = await fetchDividendsForTickers(tickers);
-
-    const synced = [];
-    for (const [ticker, dividendData] of Object.entries(results)) {
-      if (dividendData) {
-        const event = {
-          id: uuidv4(),
-          ticker,
-          record_date: dividendData.recordDate,
-          ex_dividend_date: dividendData.exDividendDate,
-          payment_date: dividendData.paymentDate,
-          amount: dividendData.dividends,
-          currency: 'CAD',
-        };
-        upsertDividendEvent(event);
-        synced.push(ticker);
-      }
-    }
+    const synced = await syncDividendEventsForTickers(tickers);
 
     res.json({ success: true, synced, total: tickers.length });
   } catch (error) {
@@ -1204,9 +1701,9 @@ app.get('/api/wealthsimple/holdings', (req, res) => {
   }
 });
 
-app.get('/api/portfolio/summary', (req, res) => {
+app.get('/api/portfolio/summary', async (req, res) => {
   try {
-    res.json(buildPortfolioSummary());
+    res.json(await buildPortfolioSummary(Boolean(req.query.refresh)));
   } catch (error) {
     console.error('Error building portfolio summary:', error);
     res.status(500).json({ error: 'Failed to build portfolio summary.' });
@@ -1215,10 +1712,38 @@ app.get('/api/portfolio/summary', (req, res) => {
 
 app.get('/api/dividend/monthly', (req, res) => {
   try {
-    res.json({ monthly: buildMonthlyDividendSummary() });
+    const { monthly, statementImport } = buildMonthlyDividendSummary();
+    res.json({
+      source: 'actual',
+      actualSources: ['investment_statement', 'wealthsimple_sync'],
+      needsSync: monthly.length === 0,
+      statementImport,
+      monthly,
+    });
   } catch (error) {
     console.error('Error building monthly dividend summary:', error);
     res.status(500).json({ error: 'Failed to build monthly dividend summary.' });
+  }
+});
+
+app.post('/api/dividend/statements/load', (req, res) => {
+  try {
+    const rebuild = Boolean(req.body?.rebuild);
+    const result = loadStatementDividends(rebuild);
+    res.json({ ok: true, source: 'investment_statement', ...result });
+  } catch (error) {
+    console.error('Error loading statement dividends:', error);
+    res.status(500).json({ error: 'Failed to load statement dividends.' });
+  }
+});
+
+app.get('/api/dividend/projection', async (req, res) => {
+  try {
+    const projection = await buildDividendProjection(Boolean(req.query.refresh));
+    res.json(projection);
+  } catch (error) {
+    console.error('Error building dividend projection:', error);
+    res.status(500).json({ error: 'Failed to build dividend projection.' });
   }
 });
 
@@ -1453,16 +1978,26 @@ app.post('/api/macro/sync', async (req, res) => {
   }
 });
 
-app.get('/api/dividend/windows', (req, res) => {
+app.get('/api/dividend/windows', async (req, res) => {
   try {
     const holdings = getPortfolioHoldings();
-    const events = getAllDividendEvents();
+    let events = getAllDividendEvents();
+    const syncUniverse = buildDividendSyncTickers();
+    if (!events.length || req.query.sync === 'all') {
+      await syncDividendEventsForTickers(req.query.sync === 'all' ? syncUniverse : syncUniverse.slice(0, 40));
+      events = getAllDividendEvents();
+    }
+    const today = ymd(new Date());
+    const cutoff = addDays(today, -45);
+    const statusRank = { open: 0, upcoming: 1, closed: 2 };
     const windows = events.map((event) => {
       const shares = holdingQuantity(holdings, event.ticker);
       const window = buildDividendWindow(event, shares);
       upsertDividendWindow(dividendWindowToRow(window));
       return window;
-    });
+    })
+      .filter((window) => window.ex_div_date >= cutoff)
+      .sort((a, b) => statusRank[a.status] - statusRank[b.status] || a.ex_div_date.localeCompare(b.ex_div_date) || a.ticker.localeCompare(b.ticker));
     res.json({ generatedAt: new Date().toISOString(), windows, stored: getDividendWindows() });
   } catch (error) {
     console.error('Dividend windows error:', error);
@@ -1482,7 +2017,13 @@ app.get('/api/portfolio/health', (req, res) => {
 app.get('/api/portfolio/layers', (req, res) => {
   try {
     const health = analyzePortfolioHealth(getPortfolioHoldings());
-    res.json({ asOf: health.as_of, totalValue: health.total_value, layers: health.layers });
+    const accountLayers = buildPortfolioLayers();
+    const accountLayerTotal = accountLayers.reduce((sum, layer) => sum + Number(layer.total_value || 0), 0);
+    res.json({
+      asOf: health.as_of,
+      totalValue: accountLayerTotal || health.total_value,
+      layers: accountLayerTotal > 0 ? accountLayers : health.layers,
+    });
   } catch (error) {
     console.error('Portfolio layers error:', error);
     res.status(500).json({ error: 'Failed to analyze portfolio layers.' });
@@ -1631,7 +2172,7 @@ app.get('/api/v2/cc-nav', async (req, res) => {
     if (ticker) {
       return res.json({ generatedAt: new Date().toISOString(), report: await analyzer.analyze(ticker, holdings) });
     }
-    res.json({ generatedAt: new Date().toISOString(), reports: await analyzer.analyzeAll(holdings) });
+    res.json({ generatedAt: new Date().toISOString(), ...(await analyzer.analyzeUniverse(holdings)) });
   } catch (error) {
     console.error('CC NAV analysis error:', error);
     res.status(500).json({ error: 'Failed to analyze covered-call NAV.' });
@@ -1791,20 +2332,382 @@ app.delete('/api/trade-schedules/:id', async (req, res) => {
 // ===== 支出分析 API =====
 
 // 列出 Spending 文件夹中的 CSV 文件
-app.get('/api/spending/csv-list', (req, res) => {
-  const spendingDir = 'F:/MyFinanceTool/FinanceData/Spending';
-  try {
-    const creditCardDir = path.join(spendingDir, 'credit card');
-    const chequingDir = path.join(spendingDir, 'chequing account');
+type SpendingAccountType = 'credit_card' | 'chequing';
+type SpendingTxDraft = {
+  id: string;
+  account_type: SpendingAccountType;
+  account_source: string;
+  source_kind: string;
+  transaction_date: string;
+  post_date: string | null;
+  type: string;
+  description: string;
+  normalized_description: string;
+  amount: number;
+  currency: string;
+  category: string | null;
+  merchant: string | null;
+  raw_data: string | null;
+  source_file: string | null;
+  transfer_flag: number;
+};
+type IncomeTxDraft = {
+  id: string;
+  account_type: 'chequing';
+  account_source: string;
+  source_kind: string;
+  transaction_date: string;
+  type: string;
+  description: string;
+  normalized_description: string;
+  amount: number;
+  currency: string;
+  income_category: string | null;
+  include_default: number;
+  raw_data: string | null;
+  source_file: string | null;
+};
+type StatementSource = {
+  accountSource: string;
+  sourceKind: string;
+  institution: string;
+  valid: boolean;
+  reason?: string;
+};
+type PdfRow = { line: string; items: Array<{ x: number; str: string }> };
 
-    const readCsvDir = (dir: string): Array<{ name: string; path: string; date: string; size: number }> => {
+const SPENDING_DIR = 'F:/MyFinanceTool/FinanceData/Spending';
+const MONTH_INDEX: Record<string, number> = {
+  JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6,
+  JUL: 7, AUG: 8, SEP: 9, SEPT: 9, OCT: 10, NOV: 11, DEC: 12,
+};
+
+const parseMoney = (value: string) => {
+  const parsed = Number(value.replace(/\$/g, '').replace(/,/g, '').trim());
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const sourceForFile = (filePath: string, accountType: SpendingAccountType): StatementSource => {
+  const fileName = path.basename(filePath).toLowerCase();
+  const ext = path.extname(fileName).replace('.', '').toLowerCase() || 'unknown';
+  if (accountType === 'credit_card') {
+    if (fileName.startsWith('credit-card-statement-transactions-')) {
+      return { accountSource: 'wealthsimple_credit_card', sourceKind: ext, institution: 'wealthsimple', valid: true };
+    }
+    if (fileName.startsWith('td_first_class_travel_visa_infinite_card_6670')) {
+      return { accountSource: 'td_visa_6670', sourceKind: ext, institution: 'td', valid: true };
+    }
+  }
+  if (accountType === 'chequing') {
+    if (fileName.startsWith('chequing-monthly-statement-transactions-')) {
+      return { accountSource: 'wealthsimple_chequing', sourceKind: ext, institution: 'wealthsimple', valid: true };
+    }
+    if (fileName.startsWith('td_all-inclusive_banking_plan_1328')) {
+      return { accountSource: 'td_chequing_1328', sourceKind: ext, institution: 'td', valid: true };
+    }
+  }
+  return { accountSource: 'unknown', sourceKind: ext, institution: 'unknown', valid: false, reason: 'Not a supported transaction statement' };
+};
+
+const sourceLabel = (source: string) => {
+  const labels: Record<string, string> = {
+    td_visa_6670: 'TD Visa 6670',
+    wealthsimple_credit_card: 'Wealthsimple Credit Card',
+    wealthsimple_chequing: 'Wealthsimple Chequing',
+    td_chequing_1328: 'TD Chequing 1328',
+  };
+  return labels[source] || source;
+};
+
+const isoFromStatementParts = (monthText: string, dayText: string, statementYear: number, statementMonth: number) => {
+  const month = MONTH_INDEX[monthText.toUpperCase()];
+  const day = Number(dayText);
+  if (!month || !Number.isFinite(day)) return '';
+  const year = month > statementMonth ? statementYear - 1 : statementYear;
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+};
+
+const extractCreditStatementContext = (text: string, fileName: string) => {
+  const match = text.match(/STATEMENT DATE:\s*([A-Za-z]+)\s+\d{1,2},\s+(\d{4})/i);
+  if (match) {
+    return {
+      statementMonth: MONTH_INDEX[match[1].slice(0, 3).toUpperCase()] || 1,
+      statementYear: Number(match[2]),
+    };
+  }
+  const fallback = fileName.match(/_([A-Za-z]{3})_\d{1,2}-(\d{4})/);
+  return {
+    statementMonth: fallback ? MONTH_INDEX[fallback[1].toUpperCase()] || 1 : new Date().getMonth() + 1,
+    statementYear: fallback ? Number(fallback[2]) : new Date().getFullYear(),
+  };
+};
+
+const extractChequingStatementContext = (text: string, fileName: string) => {
+  const match = text.match(/[A-Z]{3}\s+\d{1,2}\/\d{2}\s*-\s*([A-Z]{3})\s+\d{1,2}\/(\d{2})/i);
+  if (match) {
+    return {
+      statementMonth: MONTH_INDEX[match[1].toUpperCase()] || 1,
+      statementYear: 2000 + Number(match[2]),
+    };
+  }
+  const fallback = fileName.match(/_([A-Za-z]{3})_\d{1,2}-([A-Za-z]{3})_\d{1,2}_(\d{4})/);
+  return {
+    statementMonth: fallback ? MONTH_INDEX[fallback[2].toUpperCase()] || 1 : new Date().getMonth() + 1,
+    statementYear: fallback ? Number(fallback[3]) : new Date().getFullYear(),
+  };
+};
+
+const extractPdfRows = async (filePath: string): Promise<{ text: string; rows: PdfRow[] }> => {
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const data = new Uint8Array(fs.readFileSync(filePath));
+  const pdf = await pdfjs.getDocument({ data, disableWorker: true } as any).promise;
+  const rows: PdfRow[] = [];
+  const textLines: string[] = [];
+
+  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+    const page = await pdf.getPage(pageNumber);
+    const textContent = await page.getTextContent();
+    const pageRows: Array<{ y: number; items: Array<{ x: number; str: string }> }> = [];
+    for (const item of textContent.items as Array<{ str?: string; transform?: number[] }>) {
+      const str = (item.str || '').trim();
+      const transform = item.transform || [];
+      if (!str || transform.length < 6) continue;
+      const y = Math.round(transform[5]);
+      const x = transform[4];
+      let row = pageRows.find((candidate) => Math.abs(candidate.y - y) <= 2);
+      if (!row) {
+        row = { y, items: [] };
+        pageRows.push(row);
+      }
+      row.items.push({ x, str });
+    }
+    pageRows.sort((a, b) => b.y - a.y);
+    for (const row of pageRows) {
+      row.items.sort((a, b) => a.x - b.x);
+      const line = row.items.map((item) => item.str).join(' ').replace(/\s+/g, ' ').trim();
+      if (!line) continue;
+      rows.push({ line, items: row.items });
+      textLines.push(line);
+    }
+  }
+
+  return { text: textLines.join('\n'), rows };
+};
+
+const buildSpendingTx = (
+  accountType: SpendingAccountType,
+  tx: Omit<SpendingTxDraft, 'id' | 'account_type' | 'category' | 'merchant' | 'transfer_flag' | 'normalized_description'>,
+): SpendingTxDraft => {
+  const result = categorizeTransaction(tx.description);
+  const draft: SpendingTxDraft = {
+    ...tx,
+    id: '',
+    account_type: accountType,
+    normalized_description: normalizeDescription(tx.description),
+    category: result.category,
+    merchant: result.merchant || tx.description,
+    transfer_flag: result.transferFlag,
+  };
+  draft.id = stableSpendingId(draft);
+  return draft;
+};
+
+const buildIncomeTx = (
+  tx: Omit<IncomeTxDraft, 'id' | 'account_type' | 'income_category' | 'include_default' | 'normalized_description'>,
+): IncomeTxDraft => {
+  const incomeClass = classifyIncome(tx.type, tx.description);
+  const draft: IncomeTxDraft = {
+    ...tx,
+    id: '',
+    account_type: 'chequing',
+    normalized_description: normalizeDescription(tx.description),
+    income_category: incomeClass.category,
+    include_default: incomeClass.includeDefault,
+  };
+  draft.id = stableSpendingId({
+    ...draft,
+    account_type: 'income',
+    post_date: null,
+  });
+  return draft;
+};
+
+const parseCreditCardPdf = async (filePath: string): Promise<SpendingTxDraft[]> => {
+  const { text, rows } = await extractPdfRows(filePath);
+  const fileName = path.basename(filePath);
+  const source = sourceForFile(filePath, 'credit_card');
+  const { statementYear, statementMonth } = extractCreditStatementContext(text, fileName);
+  const txs: SpendingTxDraft[] = [];
+
+  for (const { line } of rows) {
+    if (/^(TOTAL|NET AMOUNT|PREVIOUS|NEW BALANCE|SUB-TOTAL|FOREIGN CURRENCY|@ EXCHANGE|CONTINUED)/i.test(line)) continue;
+    const match = line.match(/^([A-Z]{3})\s+(\d{1,2})\s+([A-Z]{3})\s+(\d{1,2})\s+(.+?)\s+(-?\$[\d,]+\.\d{2})/);
+    if (!match) continue;
+    const amount = parseMoney(match[6]);
+    const description = match[5].trim();
+    if (!description || amount <= 0) continue;
+    if (/PAYMENT\s*-\s*THANK YOU|TD POINTS REDEMPTION/i.test(description)) continue;
+    const transactionDate = isoFromStatementParts(match[1], match[2], statementYear, statementMonth);
+    const postDate = isoFromStatementParts(match[3], match[4], statementYear, statementMonth);
+    if (!transactionDate) continue;
+    txs.push(buildSpendingTx('credit_card', {
+      account_source: source.accountSource,
+      source_kind: source.sourceKind,
+      transaction_date: transactionDate,
+      post_date: postDate || null,
+      type: /INTEREST/i.test(description) ? 'INTEREST' : 'PURCHASE',
+      description,
+      amount,
+      currency: 'CAD',
+      raw_data: JSON.stringify({ source: 'td_credit_card_pdf', line }),
+      source_file: fileName,
+    }));
+  }
+
+  return txs;
+};
+
+const parseChequingPdf = async (filePath: string): Promise<{ spending: SpendingTxDraft[]; income: IncomeTxDraft[] }> => {
+  const { text, rows } = await extractPdfRows(filePath);
+  const fileName = path.basename(filePath);
+  const source = sourceForFile(filePath, 'chequing');
+  const { statementYear, statementMonth } = extractChequingStatementContext(text, fileName);
+  const spending: SpendingTxDraft[] = [];
+  const income: IncomeTxDraft[] = [];
+
+  for (const row of rows) {
+    if (/^(TOTAL|STARTING BALANCE|BALANCE FORWARD|Description Withdrawals|Account\/Transaction|Fees Paid|ACCOUNT ISSUED)/i.test(row.line)) continue;
+    const dateItem = row.items.find((item) => /^[A-Z]{3}\d{2}$/i.test(item.str));
+    if (!dateItem) continue;
+    const amountItems = [...row.items]
+      .filter((item) => item.x < dateItem.x && /^-?[\d,]+\.\d{2}$/.test(item.str))
+      .sort((a, b) => b.x - a.x);
+    const amountItem = amountItems.find((item) => item.x >= 330) || amountItems.find((item) => item.x < 330);
+    if (!amountItem) continue;
+    const description = row.items
+      .filter((item) => item.x < amountItem.x)
+      .map((item) => item.str)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const dateMatch = dateItem.str.match(/^([A-Z]{3})(\d{2})$/i);
+    if (!description || !dateMatch) continue;
+    const transactionDate = isoFromStatementParts(dateMatch[1], dateMatch[2], statementYear, statementMonth);
+    const amount = parseMoney(amountItem.str);
+    const type = description.split(/\s+/).slice(-1)[0]?.toUpperCase() || 'WITHDRAWAL';
+    if (!transactionDate || amount <= 0) continue;
+    if (amountItem.x >= 330) {
+      income.push(buildIncomeTx({
+        account_source: source.accountSource,
+        source_kind: source.sourceKind,
+        transaction_date: transactionDate,
+        type,
+        description,
+        amount,
+        currency: 'CAD',
+        raw_data: JSON.stringify({ source: 'td_chequing_pdf', line: row.line }),
+        source_file: fileName,
+      }));
+      continue;
+    }
+    if (!isExpense(-amount, type)) continue;
+    spending.push(buildSpendingTx('chequing', {
+      account_source: source.accountSource,
+      source_kind: source.sourceKind,
+      transaction_date: transactionDate,
+      post_date: null,
+      type,
+      description,
+      amount,
+      currency: 'CAD',
+      raw_data: JSON.stringify({ source: 'td_chequing_pdf', line: row.line }),
+      source_file: fileName,
+    }));
+  }
+
+  return { spending, income };
+};
+
+const parseCsvTransactions = (fullPath: string, accountTypeVal: SpendingAccountType): { spending: SpendingTxDraft[]; income: IncomeTxDraft[] } => {
+  const file = path.basename(fullPath);
+  const source = sourceForFile(fullPath, accountTypeVal);
+  const csvContent = fs.readFileSync(fullPath, 'utf8');
+  const rows = csvContent.trim().split('\n');
+  const header = rows[0].replace(/"/g, '').split(',').map(h => h.trim().toLowerCase());
+  const spending: SpendingTxDraft[] = [];
+  const income: IncomeTxDraft[] = [];
+
+  for (let i = 1; i < rows.length; i++) {
+    const vals = rows[i].split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map(v => v.replace(/"/g, '').trim());
+    const row: Record<string, string> = {};
+    header.forEach((h, idx) => { row[h] = vals[idx] || ''; });
+
+    if (accountTypeVal === 'credit_card') {
+      const amount = parseFloat(row['amount'] || '0');
+      const txType = (row['type'] || '').toUpperCase();
+      if (!row['transaction_date'] || isNaN(amount) || amount <= 0 || txType === 'PAYMENT') continue;
+      spending.push(buildSpendingTx('credit_card', {
+        account_source: source.accountSource,
+        source_kind: source.sourceKind,
+        transaction_date: row['transaction_date'],
+        post_date: row['post_date'] || null,
+        type: txType,
+        description: row['details'] || row['description'] || '',
+        amount: Math.abs(amount),
+        currency: row['currency'] || 'CAD',
+        raw_data: JSON.stringify(row),
+        source_file: file,
+      }));
+    } else {
+      const amount = parseFloat(row['amount'] || '0');
+      const txType = (row['transaction'] || '').toUpperCase();
+      if (!row['date'] || isNaN(amount)) continue;
+      if (amount > 0) {
+        income.push(buildIncomeTx({
+          account_source: source.accountSource,
+          source_kind: source.sourceKind,
+          transaction_date: row['date'],
+          type: txType,
+          description: row['description'] || '',
+          amount: Math.abs(amount),
+          currency: row['currency'] || 'CAD',
+          raw_data: JSON.stringify(row),
+          source_file: file,
+        }));
+        continue;
+      }
+      if (!isExpense(amount, txType)) continue;
+      spending.push(buildSpendingTx('chequing', {
+        account_source: source.accountSource,
+        source_kind: source.sourceKind,
+        transaction_date: row['date'],
+        post_date: null,
+        type: txType,
+        description: row['description'] || '',
+        amount: Math.abs(amount),
+        currency: row['currency'] || 'CAD',
+        raw_data: JSON.stringify(row),
+        source_file: file,
+      }));
+    }
+  }
+
+  return { spending, income };
+};
+
+app.get('/api/spending/csv-list', (req, res) => {
+  try {
+    const creditCardDir = path.join(SPENDING_DIR, 'credit card');
+    const chequingDir = path.join(SPENDING_DIR, 'chequing account');
+
+    const readCsvDir = (dir: string): Array<{ name: string; path: string; date: string; size: number; kind: string }> => {
       if (!fs.existsSync(dir)) return [];
       return fs.readdirSync(dir)
-        .filter(f => f.toLowerCase().endsWith('.csv'))
+        .filter(f => /\.(csv|pdf)$/i.test(f))
         .map(f => {
           const fullPath = path.join(dir, f);
           const stat = fs.statSync(fullPath);
-          return { name: f, path: fullPath, date: f.replace(/.*?(\d{4}-\d{2}-\d{2}).*/, '$1'), size: stat.size };
+          return { name: f, path: fullPath, date: f.replace(/.*?(\d{4}-\d{2}-\d{2}).*/, '$1'), size: stat.size, kind: path.extname(f).slice(1).toLowerCase() };
         })
         .sort((a, b) => b.date.localeCompare(a.date));
     };
@@ -1814,30 +2717,64 @@ app.get('/api/spending/csv-list', (req, res) => {
       chequing: readCsvDir(chequingDir),
     });
   } catch (error) {
-    console.error('Error listing spending CSV files:', error);
-    res.status(500).json({ error: 'Failed to list spending CSV files.' });
+    console.error('Error listing spending data files:', error);
+    res.status(500).json({ error: 'Failed to list spending data files.' });
   }
 });
 
 // 加载 Spending 文件夹的所有 CSV
 app.post('/api/spending/load', async (req, res) => {
-  const spendingDir = 'F:/MyFinanceTool/FinanceData/Spending';
-  const { accountType } = req.body ?? {}; // 'credit_card', 'chequing', or 'all'
+  const { accountType, rebuild } = req.body ?? {}; // 'credit_card', 'chequing', or 'all'
 
   try {
-    if (!fs.existsSync(spendingDir)) {
-      return res.status(400).json({ error: `Spending directory not found: ${spendingDir}` });
+    if (!fs.existsSync(SPENDING_DIR)) {
+      return res.status(400).json({ error: `Spending directory not found: ${SPENDING_DIR}` });
     }
 
-    let imported = 0;
-    const errors: string[] = [];
+    if (rebuild) {
+      clearSpendingTransactions();
+      clearIncomeTransactions();
+    }
 
-    const processCsv = async (dir: string, accountTypeVal: 'credit_card' | 'chequing') => {
+    let importedSpending = 0;
+    let importedIncome = 0;
+    let scannedFiles = 0;
+    const errors: string[] = [];
+    const skippedFiles: Array<{ file: string; reason: string }> = [];
+
+    const saveParsed = (parsed: { spending: SpendingTxDraft[]; income: IncomeTxDraft[] }) => {
+      for (const tx of parsed.spending) {
+        const result = saveSpendingTransaction(tx);
+        importedSpending += result.changes;
+      }
+      for (const tx of parsed.income) {
+        const result = saveIncomeTransaction(tx);
+        importedIncome += result.changes;
+      }
+    };
+
+    const processCsv = async (dir: string, accountTypeVal: SpendingAccountType) => {
       if (!fs.existsSync(dir)) return;
-      const files = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.csv'));
+      const files = fs.readdirSync(dir).filter(f => /\.(csv|pdf)$/i.test(f));
       for (const file of files) {
+        const fullPath = path.join(dir, file);
+        const source = sourceForFile(fullPath, accountTypeVal);
+        scannedFiles += 1;
+        if (!source.valid) {
+          skippedFiles.push({ file, reason: source.reason || 'Unsupported statement source' });
+          continue;
+        }
         try {
-          const fullPath = path.join(dir, file);
+          if (file.toLowerCase().endsWith('.csv')) {
+            saveParsed(parseCsvTransactions(fullPath, accountTypeVal));
+            continue;
+          }
+          if (accountTypeVal === 'credit_card') {
+            saveParsed({ spending: await parseCreditCardPdf(fullPath), income: [] });
+          } else {
+            saveParsed(await parseChequingPdf(fullPath));
+          }
+          continue;
           const csvContent = fs.readFileSync(fullPath, 'utf8');
           const rows = csvContent.trim().split('\n');
 
@@ -1851,6 +2788,19 @@ app.post('/api/spending/load', async (req, res) => {
             category: string | null; merchant: string | null;
             raw_data: string | null; source_file: string | null;
             transfer_flag: number;
+          }> = [];
+          const incomeTxs: Array<{
+            id: string;
+            account_type: 'chequing';
+            transaction_date: string;
+            type: string;
+            description: string;
+            amount: number;
+            currency: string;
+            income_category: string | null;
+            include_default: number;
+            raw_data: string | null;
+            source_file: string | null;
           }> = [];
 
           for (let i = 1; i < rows.length; i++) {
@@ -1870,7 +2820,7 @@ app.post('/api/spending/load', async (req, res) => {
               const description = row['details'] || row['description'] || '';
               const result = categorizeTransaction(description);
               tx = {
-                id: uuidv4(),
+                id: '',
                 account_type: 'credit_card',
                 transaction_date: row['transaction_date'],
                 post_date: row['post_date'] || null,
@@ -1884,18 +2834,42 @@ app.post('/api/spending/load', async (req, res) => {
                 source_file: file,
                 transfer_flag: result.transferFlag,
               };
+              tx.id = stableSpendingId(tx as any);
             } else if (accountTypeVal === 'chequing') {
               const amount = parseFloat(row['amount'] || '0');
               const txType = (row['transaction'] || '').toUpperCase();
               if (!row['date']) continue;
 
-              // Skip non-expense transactions (INT, EFT deposits)
+              const description = row['description'] || '';
+              if (amount > 0) {
+                const incomeClass = classifyIncome(txType, description);
+                const incomeTx = {
+                  id: '',
+                  account_type: 'chequing' as const,
+                  transaction_date: row['date'],
+                  type: txType,
+                  description,
+                  amount: Math.abs(amount),
+                  currency: row['currency'] || 'CAD',
+                  income_category: incomeClass.category,
+                  include_default: incomeClass.includeDefault,
+                  raw_data: JSON.stringify(row),
+                  source_file: file,
+                };
+                incomeTx.id = stableSpendingId({
+                  ...incomeTx,
+                  account_type: 'income',
+                  post_date: null,
+                } as any);
+                incomeTxs.push(incomeTx);
+                continue;
+              }
+
               if (!isExpense(amount, txType)) continue;
 
-              const description = row['description'] || '';
               const result = categorizeTransaction(description);
               tx = {
-                id: uuidv4(),
+                id: '',
                 account_type: 'chequing',
                 transaction_date: row['date'],
                 post_date: null,
@@ -1909,6 +2883,7 @@ app.post('/api/spending/load', async (req, res) => {
                 source_file: file,
                 transfer_flag: result.transferFlag,
               };
+              tx.id = stableSpendingId(tx as any);
             }
 
             if (tx) {
@@ -1918,17 +2893,21 @@ app.post('/api/spending/load', async (req, res) => {
 
           // Batch insert
           for (const tx of txs) {
-            saveSpendingTransaction(tx);
+            const result = saveSpendingTransaction(tx as any);
+            importedSpending += result.changes;
           }
-          imported += txs.length;
+          for (const tx of incomeTxs) {
+            const result = saveIncomeTransaction(tx as any);
+            importedIncome += result.changes;
+          }
         } catch (err) {
           errors.push(`${file}: ${String(err)}`);
         }
       }
     };
 
-    const creditCardDir = path.join(spendingDir, 'credit card');
-    const chequingDir = path.join(spendingDir, 'chequing account');
+    const creditCardDir = path.join(SPENDING_DIR, 'credit card');
+    const chequingDir = path.join(SPENDING_DIR, 'chequing account');
 
     if (!accountType || accountType === 'all' || accountType === 'credit_card') {
       await processCsv(creditCardDir, 'credit_card');
@@ -1936,8 +2915,27 @@ app.post('/api/spending/load', async (req, res) => {
     if (!accountType || accountType === 'all' || accountType === 'chequing') {
       await processCsv(chequingDir, 'chequing');
     }
+    if (!accountType || accountType === 'all') {
+      for (const file of fs.readdirSync(SPENDING_DIR).filter(f => /\.(csv|pdf)$/i.test(f))) {
+        scannedFiles += 1;
+        skippedFiles.push({ file, reason: 'Not in a supported transaction-account folder' });
+      }
+    }
+    const deduped = dedupeSpendingTransactions();
+    const incomeDeduped = dedupeIncomeTransactions();
 
-    res.json({ imported, errors });
+    res.json({
+      imported: importedSpending,
+      importedSpending,
+      importedIncome,
+      incomeImported: importedIncome,
+      deduped: deduped.changes,
+      incomeDeduped: incomeDeduped.changes,
+      scannedFiles,
+      skippedFiles,
+      errors,
+      rebuilt: Boolean(rebuild),
+    });
   } catch (error) {
     console.error('Spending load error:', error);
     res.status(500).json({ error: 'Failed to load spending data.' });
@@ -1970,6 +2968,18 @@ app.get('/api/spending/analysis', (req, res) => {
   } catch (error) {
     console.error('Error getting spending analysis:', error);
     res.status(500).json({ error: 'Failed to get spending analysis.' });
+  }
+});
+
+app.get('/api/income/analysis', (req, res) => {
+  try {
+    const month = (req.query.month as string) || undefined;
+    const includeDividends = String(req.query.includeDividends || 'false') === 'true';
+    if (includeDividends) ensureStatementDividendsLoaded();
+    res.json(getIncomeAnalysis(month, includeDividends));
+  } catch (error) {
+    console.error('Error getting income analysis:', error);
+    res.status(500).json({ error: 'Failed to get income analysis.' });
   }
 });
 
@@ -2023,6 +3033,7 @@ app.delete('/api/spending/categories/:id', (req, res) => {
 app.post('/api/spending/clear', (req, res) => {
   try {
     clearSpendingTransactions();
+    clearIncomeTransactions();
     res.json({ success: true });
   } catch (error) {
     console.error('Error clearing spending data:', error);
@@ -2077,6 +3088,15 @@ export async function startServer() {
 
       const count = await manualScanFolder(folderPath);
       res.json({ success: true, imported: count });
+    } catch (error) {
+      res.status(500).json({ error: String(error) });
+    }
+  });
+
+  app.post('/api/watcher/paths', async (req, res) => {
+    try {
+      const watchPaths = Array.isArray(req.body?.watchPaths) ? req.body.watchPaths : [];
+      res.json(await updateWatchPaths(watchPaths));
     } catch (error) {
       res.status(500).json({ error: String(error) });
     }
