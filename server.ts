@@ -74,12 +74,19 @@ import { TargetRebalanceExecution } from './src/engine/v2/execution/target-rebal
 import { toLegacyAllocation } from './src/engine/v2/adapters/allocation.ts';
 import { buildIncomeFundUniverse, NavAnalyzer } from './src/engine/v2/analyzers/covered-call-nav.ts';
 import type { Insight, Slice } from './src/engine/v2/core/slice.ts';
-const envSearchDirs = [
+import { buildMarketRadarReport, fetchMarketRadarUniverse, type RadarUniverseItem } from './src/engine/market-radar.ts';
+const envRoots = [
   process.env.APP_ENV_DIR,
   process.env.PORTABLE_EXECUTABLE_DIR,
   process.env.PORTABLE_EXECUTABLE_FILE ? path.dirname(process.env.PORTABLE_EXECUTABLE_FILE) : undefined,
   process.cwd(),
 ].filter((value): value is string => Boolean(value));
+
+const envSearchDirs = Array.from(new Set(envRoots.flatMap((directory) => [
+  directory,
+  path.resolve(directory, '..'),
+  path.resolve(directory, '..', '..'),
+])));
 
 for (const directory of envSearchDirs) {
   for (const filename of ['.env.local', '.env']) {
@@ -108,7 +115,19 @@ const DEFAULT_ANALYSIS_TICKERS = ['XDIV.TO', 'XEI.TO', 'EIT-UN.TO', 'ECHI.TO', '
 const WEALTHSIMPLE_OWNERS = ['me', 'spouse'] as const;
 const INVESTMENT_STATEMENT_DIR = process.env.INVESTMENT_STATEMENT_DIR || 'F:/MyFinanceTool/FinanceData/Self Investment account';
 const DEFAULT_USD_TO_CAD = Number(process.env.DEFAULT_USD_TO_CAD || 1.360999);
+const STATEMENT_IMPORT_VERSION = 2;
+const KNOWN_STATEMENT_ACCOUNT_OWNERS = new Map([
+  ['H89905840CAD', 'me'],
+  ['H899057K5CAD', 'me'],
+  ['HQ941GJ02CAD', 'me'],
+  ['H89905105CAD', 'spouse'],
+  ['H89905345CAD', 'spouse'],
+  ['H899052K0CAD', 'spouse'],
+  ['HQ8K3FH41CAD', 'spouse'],
+] as const);
 type WealthsimpleOwner = typeof WEALTHSIMPLE_OWNERS[number];
+type StatementOwner = WealthsimpleOwner | 'unknown';
+type StatementOwnerSource = 'wealthsimple_account' | 'known_account' | 'path_segment' | 'unknown';
 
 const normalizeWealthsimpleOwner = (value: unknown): WealthsimpleOwner => {
   return value === 'spouse' ? 'spouse' : 'me';
@@ -460,19 +479,64 @@ const collectFilesRecursive = (root: string, matcher: (filePath: string) => bool
   return files;
 };
 
-const investmentStatementOwner = (filePath: string) => {
-  const relative = path.relative(INVESTMENT_STATEMENT_DIR, filePath);
-  const ownerSegment = relative.split(path.sep)[0] || 'me';
-  if (/shino|spouse|wife/i.test(ownerSegment)) return 'spouse';
-  if (/ada|me|self/i.test(ownerSegment)) return 'me';
-  return ownerSegment.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'me';
-};
-
 const investmentStatementAccountId = (filePath: string) => {
   const fileName = path.basename(filePath);
   const accountId = fileName.match(/transactions-([A-Z0-9]+)-\d{4}-\d{2}-\d{2}/i)?.[1];
   if (accountId) return accountId.toUpperCase();
   return fileName.replace(/\.[^.]+$/, '').slice(0, 80);
+};
+
+const normalizeStatementAccountNumber = (value: unknown) => String(value || '')
+  .toUpperCase()
+  .replace(/[^A-Z0-9]/g, '');
+
+const buildStatementAccountOwnerMap = () => {
+  const accountOwners = new Map<string, { owner: WealthsimpleOwner; source: StatementOwnerSource }>();
+
+  for (const [accountNumber, owner] of KNOWN_STATEMENT_ACCOUNT_OWNERS.entries()) {
+    accountOwners.set(normalizeStatementAccountNumber(accountNumber), { owner, source: 'known_account' });
+  }
+
+  const summary = getWealthsimpleSummary() as {
+    accounts?: Array<{ number?: string | null; owner?: string | null }>;
+  };
+
+  for (const account of summary.accounts || []) {
+    const accountNumber = normalizeStatementAccountNumber(account.number);
+    if (!accountNumber) continue;
+    accountOwners.set(accountNumber, {
+      owner: normalizeWealthsimpleOwner(account.owner),
+      source: 'wealthsimple_account',
+    });
+  }
+
+  return accountOwners;
+};
+
+const investmentStatementOwner = (
+  filePath: string,
+  accountId: string,
+  accountOwnerMap: Map<string, { owner: WealthsimpleOwner; source: StatementOwnerSource }>,
+): { owner: StatementOwner; source: StatementOwnerSource } => {
+  const accountOwner = accountOwnerMap.get(normalizeStatementAccountNumber(accountId));
+  if (accountOwner) {
+    return accountOwner;
+  }
+
+  const pathSegments = path.relative(INVESTMENT_STATEMENT_DIR, filePath)
+    .split(/[\\/]+/)
+    .map((segment) => segment.toLowerCase())
+    .filter(Boolean);
+
+  if (pathSegments.includes('shino')) {
+    return { owner: 'me', source: 'path_segment' };
+  }
+
+  if (pathSegments.includes('ada')) {
+    return { owner: 'spouse', source: 'path_segment' };
+  }
+
+  return { owner: 'unknown', source: 'unknown' };
 };
 
 const investmentStatementTicker = (description: string) => {
@@ -490,6 +554,13 @@ let lastStatementDividendImportResult: {
   scannedFiles: number;
   imported: number;
   dividendRows: number;
+  duplicateRows: number;
+  duplicateGroups: number;
+  unknownOwnerRows: number;
+  unknownTickerRows: number;
+  usdRows: number;
+  usdMissingFxRows: number;
+  fxEstimatedRows: number;
   skippedFiles: Array<{ file: string; reason: string }>;
   errors: string[];
 } | null = null;
@@ -499,6 +570,13 @@ const loadStatementDividends = (rebuild = false) => {
     scannedFiles: 0,
     imported: 0,
     dividendRows: 0,
+    duplicateRows: 0,
+    duplicateGroups: 0,
+    unknownOwnerRows: 0,
+    unknownTickerRows: 0,
+    usdRows: 0,
+    usdMissingFxRows: 0,
+    fxEstimatedRows: 0,
     skippedFiles: [] as Array<{ file: string; reason: string }>,
     errors: [] as string[],
   };
@@ -518,6 +596,9 @@ const loadStatementDividends = (rebuild = false) => {
     INVESTMENT_STATEMENT_DIR,
     (filePath) => /\.csv$/i.test(filePath) && /monthly-statement-transactions/i.test(path.basename(filePath)),
   );
+  const accountOwnerMap = buildStatementAccountOwnerMap();
+  const seenStatementRows = new Set<string>();
+  const duplicateStatementRows = new Set<string>();
 
   for (const filePath of files) {
     result.scannedFiles += 1;
@@ -529,8 +610,9 @@ const loadStatementDividends = (rebuild = false) => {
         continue;
       }
       const header = parseCsvLine(lines[0]).map((item) => item.toLowerCase());
-      const owner = investmentStatementOwner(filePath);
       const accountId = investmentStatementAccountId(filePath);
+      const ownerResolution = investmentStatementOwner(filePath, accountId, accountOwnerMap);
+      const owner = ownerResolution.owner;
 
       for (const line of lines.slice(1)) {
         const values = parseCsvLine(line);
@@ -545,7 +627,29 @@ const loadStatementDividends = (rebuild = false) => {
 
         const ticker = investmentStatementTicker(description);
         const fxRate = statementFxRate(description);
+        const fxEstimated = currency === 'USD' && !fxRate;
         const normalizedDescription = normalizeDescription(description);
+        const duplicateKey = [
+          owner,
+          accountId,
+          occurredAt,
+          normalizedDescription,
+          amount.toFixed(2),
+          currency,
+        ].join('|');
+        if (seenStatementRows.has(duplicateKey)) {
+          result.duplicateRows += 1;
+          duplicateStatementRows.add(duplicateKey);
+        } else {
+          seenStatementRows.add(duplicateKey);
+        }
+        if (owner === 'unknown') result.unknownOwnerRows += 1;
+        if (!ticker) result.unknownTickerRows += 1;
+        if (currency === 'USD') {
+          result.usdRows += 1;
+          if (!fxRate) result.usdMissingFxRows += 1;
+          if (fxEstimated) result.fxEstimatedRows += 1;
+        }
         const activityId = `statement:${stableSpendingId({
           account_type: 'dividend',
           account_source: `${owner}:${accountId}`,
@@ -569,13 +673,16 @@ const loadStatementDividends = (rebuild = false) => {
           currency,
           description,
           raw_data: JSON.stringify({
+            statementImportVersion: STATEMENT_IMPORT_VERSION,
             source: 'investment_statement',
             file: fileName,
             fullPath: filePath,
             owner,
+            ownerSource: ownerResolution.source,
             accountId,
             transaction,
-            fxRate,
+            fxRate: fxRate || DEFAULT_USD_TO_CAD,
+            fxEstimated,
             row,
           }),
         });
@@ -587,16 +694,27 @@ const loadStatementDividends = (rebuild = false) => {
     }
   }
 
+  result.duplicateGroups = duplicateStatementRows.size;
   lastStatementDividendImportAt = Date.now();
   lastStatementDividendImportResult = result;
   return result;
+};
+
+const statementDividendsNeedRebuild = () => {
+  const statementRows = getActualDividendRows().filter((row) => String(row.activity_id || '').startsWith('statement:'));
+  if (!statementRows.length) return false;
+
+  return statementRows.some((row) => {
+    const raw = parseJsonField(row.raw_data || '{}') as { statementImportVersion?: number } | string;
+    return typeof raw !== 'object' || raw === null || raw.statementImportVersion !== STATEMENT_IMPORT_VERSION;
+  });
 };
 
 const ensureStatementDividendsLoaded = () => {
   if (Date.now() - lastStatementDividendImportAt < 5 * 60 * 1000 && lastStatementDividendImportResult) {
     return lastStatementDividendImportResult;
   }
-  return loadStatementDividends(false);
+  return loadStatementDividends(statementDividendsNeedRebuild());
 };
 
 const classifyIncome = (type: string, description: string) => {
@@ -713,6 +831,7 @@ type ProjectionHolding = {
 
 type DividendProjectionRow = ProjectionHolding & {
   yahooTicker: string;
+  dividendCurrency: string;
   annualPerShare: number;
   annualCad: number;
   monthlyCad: number;
@@ -721,8 +840,30 @@ type DividendProjectionRow = ProjectionHolding & {
   latestDividendDate: string | null;
   latestDividendAmount: number | null;
   trailingAnnualPerShare: number;
-  source: 'yahoo' | 'no_yahoo_dividend_history' | 'error';
+  source: 'statement_recent_actual' | 'yahoo' | 'no_yahoo_dividend_history' | 'error';
+  statementMonthlyCad?: number;
+  statementAnnualCad?: number;
+  statementCoveredMonths?: string[];
+  statementMonthsWithPayments?: number;
+  statementLatestMonth?: string | null;
+  statementLatestMonthCad?: number;
+  yahooMonthlyCad?: number;
+  yahooAnnualCad?: number;
+  projectionMethod?: string;
+  confidence?: 'high' | 'medium' | 'low';
   error?: string;
+};
+
+type StatementDividendRunRate = {
+  ticker: string;
+  monthlyCad: number;
+  annualCad: number;
+  coveredMonths: string[];
+  monthsWithPayments: number;
+  latestMonth: string | null;
+  latestMonthCad: number;
+  rowCount: number;
+  dominantCurrency: string;
 };
 
 const aggregateProjectionHoldings = (): ProjectionHolding[] => {
@@ -754,6 +895,78 @@ const dividendFrequency = (history: Array<{ date: string; amount: number }>) => 
   return 1;
 };
 
+const normalizeProjectionTicker = (ticker: string | null | undefined) => String(ticker || '')
+  .toUpperCase()
+  .replace(/-/g, '.')
+  .replace(/\.TO$/, '')
+  .trim();
+
+const buildStatementDividendRunRates = (): {
+  rates: Map<string, StatementDividendRunRate>;
+  coveredMonths: string[];
+  dividendRows: number;
+} => {
+  ensureStatementDividendsLoaded();
+  const dividends = getActualDividendRows();
+  const currentMonth = ymd(new Date()).slice(0, 7);
+  const monthlyByTicker = new Map<string, Map<string, number>>();
+  const rowCountByTicker = new Map<string, number>();
+  const currencyByTicker = new Map<string, Map<string, number>>();
+  const months = new Set<string>();
+
+  for (const dividend of dividends) {
+    const ticker = normalizeProjectionTicker(dividend.ticker);
+    const amount = Number(dividend.amount || 0);
+    const occurredAt = String(dividend.occurred_at || '');
+    if (!ticker || !amount || !occurredAt) continue;
+    const month = occurredAt.slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(month) || month >= currentMonth) continue;
+
+    const raw = parseJsonField(dividend.raw_data || '{}') as { fxRate?: number } | string;
+    const fxRate = typeof raw === 'object' && raw !== null && Number(raw.fxRate) > 0 ? Number(raw.fxRate) : DEFAULT_USD_TO_CAD;
+    const currency = (dividend.currency || 'CAD').toUpperCase();
+    const cadAmount = amountToCad(amount, currency, fxRate);
+
+    const tickerMonths = monthlyByTicker.get(ticker) || new Map<string, number>();
+    tickerMonths.set(month, (tickerMonths.get(month) || 0) + cadAmount);
+    monthlyByTicker.set(ticker, tickerMonths);
+    rowCountByTicker.set(ticker, (rowCountByTicker.get(ticker) || 0) + 1);
+
+    const currencies = currencyByTicker.get(ticker) || new Map<string, number>();
+    currencies.set(currency, (currencies.get(currency) || 0) + 1);
+    currencyByTicker.set(ticker, currencies);
+    months.add(month);
+  }
+
+  const coveredMonths = Array.from(months).sort().slice(-3);
+  const denominator = coveredMonths.length || 1;
+  const rates = new Map<string, StatementDividendRunRate>();
+
+  for (const [ticker, tickerMonths] of monthlyByTicker.entries()) {
+    const totalCad = coveredMonths.reduce((sum, month) => sum + (tickerMonths.get(month) || 0), 0);
+    if (totalCad <= 0) continue;
+    const monthsWithPayments = coveredMonths.filter((month) => (tickerMonths.get(month) || 0) > 0).length;
+    const latestMonth = Array.from(tickerMonths.keys()).filter((month) => coveredMonths.includes(month)).sort().at(-1) || null;
+    const currencies = currencyByTicker.get(ticker) || new Map<string, number>();
+    const dominantCurrency = Array.from(currencies.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || 'CAD';
+    const monthlyCad = totalCad / denominator;
+
+    rates.set(ticker, {
+      ticker,
+      monthlyCad: roundMoney(monthlyCad),
+      annualCad: roundMoney(monthlyCad * 12),
+      coveredMonths,
+      monthsWithPayments,
+      latestMonth,
+      latestMonthCad: roundMoney(latestMonth ? tickerMonths.get(latestMonth) || 0 : 0),
+      rowCount: rowCountByTicker.get(ticker) || 0,
+      dominantCurrency,
+    });
+  }
+
+  return { rates, coveredMonths, dividendRows: dividends.length };
+};
+
 const mapWithLimit = async <T, R>(items: T[], limit: number, mapper: (item: T, index: number) => Promise<R>) => {
   const results = new Array<R>(items.length);
   let cursor = 0;
@@ -778,14 +991,41 @@ const buildDividendProjection = async (refresh = false) => {
     const end = ymd(new Date());
     const start = ymd(new Date(new Date(`${end}T00:00:00`).setMonth(new Date(`${end}T00:00:00`).getMonth() - 18)));
     const trailingStart = addDays(end, -365);
+    const statementRunRates = buildStatementDividendRunRates();
+    const applyStatementRunRate = (holding: ProjectionHolding, row: DividendProjectionRow): DividendProjectionRow => {
+      const statement = statementRunRates.rates.get(normalizeProjectionTicker(holding.ticker));
+      if (!statement || statement.monthlyCad <= 0) return row;
+      const yahooAnnualCad = row.annualCad;
+      const yahooMonthlyCad = row.monthlyCad;
+      return {
+        ...row,
+        annualCad: statement.annualCad,
+        monthlyCad: statement.monthlyCad,
+        source: 'statement_recent_actual',
+        statementMonthlyCad: statement.monthlyCad,
+        statementAnnualCad: statement.annualCad,
+        statementCoveredMonths: statement.coveredMonths,
+        statementMonthsWithPayments: statement.monthsWithPayments,
+        statementLatestMonth: statement.latestMonth,
+        statementLatestMonthCad: statement.latestMonthCad,
+        yahooMonthlyCad,
+        yahooAnnualCad,
+        projectionMethod: 'recent_actual_3_complete_months',
+        confidence: statement.monthsWithPayments >= 2 ? 'high' : 'medium',
+      };
+    };
+
     const rows = await mapWithLimit(holdings, 6, async (holding): Promise<DividendProjectionRow> => {
-      const yahooTicker = toYahooTicker(holding.ticker, holding.currency);
+      const statement = statementRunRates.rates.get(normalizeProjectionTicker(holding.ticker));
+      const dividendCurrency = statement?.dominantCurrency || holding.currency;
+      const yahooTicker = toYahooTicker(holding.ticker, dividendCurrency);
       try {
         const history = await fetchYahooDividendHistory(yahooTicker, start, end);
         if (!history.length) {
-          return {
+          return applyStatementRunRate(holding, {
             ...holding,
             yahooTicker,
+            dividendCurrency,
             annualPerShare: 0,
             annualCad: 0,
             monthlyCad: 0,
@@ -795,7 +1035,9 @@ const buildDividendProjection = async (refresh = false) => {
             latestDividendAmount: null,
             trailingAnnualPerShare: 0,
             source: 'no_yahoo_dividend_history',
-          };
+            projectionMethod: 'no_yahoo_dividend_history',
+            confidence: 'low',
+          });
         }
 
         for (const event of history) {
@@ -808,7 +1050,7 @@ const buildDividendProjection = async (refresh = false) => {
               type: 'DIVIDEND',
               description: `${holding.ticker}:${event.date}`,
               amount: event.amount,
-              currency: holding.currency,
+              currency: dividendCurrency,
               source_file: null,
             }),
             ticker: holding.ticker,
@@ -816,7 +1058,7 @@ const buildDividendProjection = async (refresh = false) => {
             ex_dividend_date: event.date,
             payment_date: addDays(event.date, 10),
             amount: event.amount,
-            currency: holding.currency,
+            currency: dividendCurrency,
           });
         }
 
@@ -828,11 +1070,12 @@ const buildDividendProjection = async (refresh = false) => {
         const trailingAnnualPerShare = trailing.reduce((sum, event) => sum + event.amount, 0);
         const latest = history.at(-1)!;
         const annualNative = annualPerShare * holding.shares;
-        const annualCad = amountToCad(annualNative, holding.currency);
+        const annualCad = amountToCad(annualNative, dividendCurrency);
 
-        return {
+        return applyStatementRunRate(holding, {
           ...holding,
           yahooTicker,
+          dividendCurrency,
           annualPerShare: roundMoney(annualPerShare),
           annualCad: roundMoney(annualCad),
           monthlyCad: roundMoney(annualCad / 12),
@@ -842,11 +1085,14 @@ const buildDividendProjection = async (refresh = false) => {
           latestDividendAmount: latest.amount,
           trailingAnnualPerShare: roundMoney(trailingAnnualPerShare),
           source: 'yahoo',
-        };
+          projectionMethod: 'yahoo_current_shares',
+          confidence: 'medium',
+        });
       } catch (error) {
-        return {
+        return applyStatementRunRate(holding, {
           ...holding,
           yahooTicker,
+          dividendCurrency,
           annualPerShare: 0,
           annualCad: 0,
           monthlyCad: 0,
@@ -856,23 +1102,32 @@ const buildDividendProjection = async (refresh = false) => {
           latestDividendAmount: null,
           trailingAnnualPerShare: 0,
           source: 'error',
+          projectionMethod: 'yahoo_error',
+          confidence: 'low',
           error: error instanceof Error ? error.message : String(error),
-        };
+        });
       }
     });
 
     const included = rows.filter((row) => row.annualCad > 0);
     const annualCad = roundMoney(included.reduce((sum, row) => sum + row.annualCad, 0));
+    const statementBacked = rows.filter((row) => row.source === 'statement_recent_actual').length;
+    const yahooBacked = rows.filter((row) => row.source === 'yahoo').length;
     return {
-      source: 'yahoo+current_holdings',
+      source: 'statement_recent_actual+yahoo_current_holdings',
       generatedAt: new Date().toISOString(),
       holdingsCount: holdings.length,
       dividendPayers: included.length,
+      statementBacked,
+      yahooBacked,
+      noData: rows.filter((row) => row.annualCad <= 0).length,
+      statementCoveredMonths: statementRunRates.coveredMonths,
+      statementDividendRows: statementRunRates.dividendRows,
       annualCad,
       monthlyCad: roundMoney(annualCad / 12),
       rows,
     };
-  }, (projection) => projection.holdingsCount === 0 || projection.rows.some((row) => row.source === 'yahoo'));
+  }, (projection) => projection.holdingsCount === 0 || projection.rows.some((row) => row.annualCad > 0));
 };
 
 type StrategyItem = {
@@ -1015,39 +1270,235 @@ const buildPortfolioLayers = () => {
 const buildMonthlyDividendSummary = () => {
   const statementImport = ensureStatementDividendsLoaded();
   const dividends = getActualDividendRows();
-  const rows = new Map<string, { month: string; cadTotal: number; usdTotal: number; totalCad: number; count: number }>();
-  const add = (month: string, amount: number, currency: string | null | undefined, fxRate = 1.35) => {
-    if (!month) return;
+  const scopes = ['family', 'me', 'spouse', 'unknown'];
+  const rowsByScope: Record<string, Map<string, { month: string; cadTotal: number; usdTotal: number; totalCad: number; count: number }>> = {};
+  const tickerRowsByScope: Record<string, Map<string, Map<string, number>>> = {};
+  const tickerCountsByScope: Record<string, Map<string, Map<string, number>>> = {};
+  const qualityByMonth = new Map<string, {
+    month: string;
+    dividendRows: number;
+    unknownOwnerRows: number;
+    unknownTickerRows: number;
+    usdRows: number;
+    usdMissingFxRows: number;
+    fxEstimatedRows: number;
+    owners: Record<string, { rows: number; totalCad: number }>;
+    accounts: Record<string, { owner: string; rows: number; totalCad: number }>;
+  }>();
+
+  for (const scope of scopes) {
+    rowsByScope[scope] = new Map();
+    tickerRowsByScope[scope] = new Map();
+    tickerCountsByScope[scope] = new Map();
+  }
+
+  const addMonthly = (scope: string, month: string, amount: number, currency: string, cadAmount: number) => {
+    const rows = rowsByScope[scope] || rowsByScope.family;
     const current = rows.get(month) || { month, cadTotal: 0, usdTotal: 0, totalCad: 0, count: 0 };
-    if ((currency || 'CAD').toUpperCase() === 'USD') {
+    if (currency === 'USD') {
       current.usdTotal += amount;
-      current.totalCad += amount * fxRate;
     } else {
       current.cadTotal += amount;
-      current.totalCad += amount;
     }
+    current.totalCad += cadAmount;
     current.count += 1;
     rows.set(month, current);
+  };
+
+  const addTicker = (scope: string, month: string, ticker: string, cadAmount: number) => {
+    const scopeTickerRows = tickerRowsByScope[scope] || tickerRowsByScope.family;
+    const currentTickerRows = scopeTickerRows.get(month) || new Map<string, number>();
+    currentTickerRows.set(ticker, (currentTickerRows.get(ticker) || 0) + cadAmount);
+    scopeTickerRows.set(month, currentTickerRows);
+
+    const scopeTickerCounts = tickerCountsByScope[scope] || tickerCountsByScope.family;
+    const currentTickerCounts = scopeTickerCounts.get(month) || new Map<string, number>();
+    currentTickerCounts.set(ticker, (currentTickerCounts.get(ticker) || 0) + 1);
+    scopeTickerCounts.set(month, currentTickerCounts);
+  };
+
+  const addQuality = (month: string, owner: string, accountId: string, ticker: string, currency: string, cadAmount: number, fxEstimated: boolean) => {
+    const current = qualityByMonth.get(month) || {
+      month,
+      dividendRows: 0,
+      unknownOwnerRows: 0,
+      unknownTickerRows: 0,
+      usdRows: 0,
+      usdMissingFxRows: 0,
+      fxEstimatedRows: 0,
+      owners: {},
+      accounts: {},
+    };
+    current.dividendRows += 1;
+    if (owner === 'unknown') current.unknownOwnerRows += 1;
+    if (!ticker || ticker === 'UNASSIGNED') current.unknownTickerRows += 1;
+    if (currency === 'USD') {
+      current.usdRows += 1;
+      if (fxEstimated) current.usdMissingFxRows += 1;
+    }
+    if (fxEstimated) current.fxEstimatedRows += 1;
+
+    const ownerRow = current.owners[owner] || { rows: 0, totalCad: 0 };
+    ownerRow.rows += 1;
+    ownerRow.totalCad += cadAmount;
+    current.owners[owner] = ownerRow;
+
+    const accountKey = accountId || 'unknown-account';
+    const accountRow = current.accounts[accountKey] || { owner, rows: 0, totalCad: 0 };
+    accountRow.rows += 1;
+    accountRow.totalCad += cadAmount;
+    current.accounts[accountKey] = accountRow;
+    qualityByMonth.set(month, current);
   };
 
   for (const dividend of dividends) {
     const amount = Number(dividend.amount || 0);
     if (!amount || !dividend.occurred_at) continue;
-    const raw = parseJsonField(dividend.raw_data || '{}') as { fxRate?: number } | string;
-    const fxRate = typeof raw === 'object' && raw !== null && Number(raw.fxRate) > 0 ? Number(raw.fxRate) : DEFAULT_USD_TO_CAD;
-    add(String(dividend.occurred_at).slice(0, 7), amount, dividend.currency, fxRate);
+    const raw = parseJsonField(dividend.raw_data || '{}') as Record<string, unknown> | string;
+    const rawObject = typeof raw === 'object' && raw !== null ? raw : {};
+    const fxRate = Number(rawObject.fxRate) > 0 ? Number(rawObject.fxRate) : DEFAULT_USD_TO_CAD;
+    const month = String(dividend.occurred_at).slice(0, 7);
+    const currency = String(dividend.currency || 'CAD').toUpperCase();
+    const cadAmount = amountToCad(amount, currency, fxRate);
+    const owner = ['me', 'spouse'].includes(String(dividend.owner)) ? String(dividend.owner) : 'unknown';
+    const accountId = String(dividend.account_id || rawObject.accountId || '').toUpperCase();
+    const ticker = String(dividend.ticker || 'Unassigned').toUpperCase();
+    const fxEstimated = Boolean(rawObject.fxEstimated) || (currency === 'USD' && Number(rawObject.statementImportVersion) < STATEMENT_IMPORT_VERSION);
+    const activeScopes = ['family', owner];
+
+    for (const scope of activeScopes) {
+      addMonthly(scope, month, amount, currency, cadAmount);
+      addTicker(scope, month, ticker, cadAmount);
+    }
+    addQuality(month, owner, accountId, ticker, currency, cadAmount, fxEstimated);
   }
 
-  const monthly = Array.from(rows.values())
+  const toMonthly = (rows: Map<string, { month: string; cadTotal: number; usdTotal: number; totalCad: number; count: number }>) => Array.from(rows.values())
     .map((item) => ({
       ...item,
-      cadTotal: Math.round(item.cadTotal * 100) / 100,
-      usdTotal: Math.round(item.usdTotal * 100) / 100,
-      totalCad: Math.round(item.totalCad * 100) / 100,
+      cadTotal: roundMoney(item.cadTotal),
+      usdTotal: roundMoney(item.usdTotal),
+      totalCad: roundMoney(item.totalCad),
     }))
     .sort((a, b) => a.month.localeCompare(b.month));
 
-  return { monthly, statementImport };
+  const toMonthlyByTicker = (tickerRows: Map<string, Map<string, number>>, tickerCounts: Map<string, Map<string, number>>) => Array.from(tickerRows.entries())
+    .map(([month, tickers]) => ({
+      month,
+      tickers: Array.from(tickers.entries())
+        .map(([ticker, totalCad]) => ({
+          ticker,
+          totalCad: roundMoney(totalCad),
+          count: tickerCounts.get(month)?.get(ticker) || 0,
+        }))
+        .sort((a, b) => b.totalCad - a.totalCad),
+    }))
+    .sort((a, b) => a.month.localeCompare(b.month));
+
+  const buildInsight = (scope: string) => {
+    const monthly = toMonthly(rowsByScope[scope]);
+    const tickerRows = tickerRowsByScope[scope];
+    const tickerCounts = tickerCountsByScope[scope];
+    const latestMonth = monthly.at(-1)?.month || null;
+    const previousMonth = monthly.length > 1 ? monthly.at(-2)?.month || null : null;
+    const latestTotal = latestMonth ? rowsByScope[scope].get(latestMonth)?.totalCad || 0 : 0;
+    const previousTotal = previousMonth ? rowsByScope[scope].get(previousMonth)?.totalCad || 0 : 0;
+    const latestTickers = latestMonth ? tickerRows.get(latestMonth) || new Map<string, number>() : new Map<string, number>();
+    const previousTickers = previousMonth ? tickerRows.get(previousMonth) || new Map<string, number>() : new Map<string, number>();
+    const latestCounts = latestMonth ? tickerCounts.get(latestMonth) || new Map<string, number>() : new Map<string, number>();
+    const previousCounts = previousMonth ? tickerCounts.get(previousMonth) || new Map<string, number>() : new Map<string, number>();
+    const allTickers = Array.from(new Set([...latestTickers.keys(), ...previousTickers.keys()]));
+    const tickerChanges = allTickers
+      .map((ticker) => {
+        const currentCad = latestTickers.get(ticker) || 0;
+        const previousCad = previousTickers.get(ticker) || 0;
+        return {
+          ticker,
+          currentCad: roundMoney(currentCad),
+          previousCad: roundMoney(previousCad),
+          changeCad: roundMoney(currentCad - previousCad),
+        };
+      })
+      .sort((a, b) => Math.abs(b.changeCad) - Math.abs(a.changeCad));
+    const topIncreases = tickerChanges.filter((item) => item.changeCad > 0).sort((a, b) => b.changeCad - a.changeCad).slice(0, 5);
+    const topDecreases = tickerChanges.filter((item) => item.changeCad < 0).sort((a, b) => a.changeCad - b.changeCad).slice(0, 5);
+    const changeCad = roundMoney(latestTotal - previousTotal);
+    const changePct = previousTotal > 0 ? Math.round((changeCad / previousTotal) * 1000) / 10 : null;
+    const topTicker = latestTickers.size ? Array.from(latestTickers.entries()).sort((a, b) => b[1] - a[1])[0] : null;
+    const topTickerShare = topTicker && latestTotal > 0 ? Math.round((topTicker[1] / latestTotal) * 1000) / 10 : 0;
+    const absPct = Math.abs(changePct || 0);
+    const status = !previousMonth ? 'insufficient_history' : absPct <= 20 ? 'healthy' : absPct <= 40 ? 'watch' : 'large_move';
+    const frequencySignals = allTickers
+      .map((ticker) => ({
+        ticker,
+        currentCount: latestCounts.get(ticker) || 0,
+        previousCount: previousCounts.get(ticker) || 0,
+      }))
+      .filter((item) => item.currentCount !== item.previousCount)
+      .sort((a, b) => Math.abs(b.currentCount - b.previousCount) - Math.abs(a.currentCount - a.previousCount))
+      .slice(0, 5);
+    const quality = latestMonth ? qualityByMonth.get(latestMonth) : null;
+    const missingOwners = scope === 'family' && quality
+      ? ['me', 'spouse'].filter((owner) => !quality.owners[owner]?.rows)
+      : [];
+    const anomalies = [
+      ...(topTicker && topTickerShare >= 35 ? [`${topTicker[0]} contributes ${topTickerShare}% of the latest month.`] : []),
+      ...(topIncreases.filter((item) => item.previousCad === 0 && item.currentCad >= 25).slice(0, 3).map((item) => `${item.ticker} appears this month but was absent last month.`)),
+      ...(topDecreases.filter((item) => item.currentCad === 0 && item.previousCad >= 25).slice(0, 3).map((item) => `${item.ticker} paid last month but not this month.`)),
+      ...(frequencySignals.slice(0, 2).map((item) => `${item.ticker} payment count changed from ${item.previousCount} to ${item.currentCount}.`)),
+      ...(quality?.unknownOwnerRows ? [`${quality.unknownOwnerRows} rows have unknown owner mapping.`] : []),
+      ...(quality?.unknownTickerRows ? [`${quality.unknownTickerRows} rows have unknown ticker mapping.`] : []),
+      ...(quality?.fxEstimatedRows ? [`${quality.fxEstimatedRows} USD rows use estimated FX.`] : []),
+      ...(missingOwners.length ? [`Missing owner data for ${missingOwners.join(', ')} in ${latestMonth}.`] : []),
+      ...(status === 'large_move' ? [`Month-over-month move is ${changePct}% and should be checked for timing or one-off payouts.`] : []),
+    ];
+
+    return {
+      scope,
+      latestMonth,
+      previousMonth,
+      latestTotalCad: roundMoney(latestTotal),
+      previousTotalCad: roundMoney(previousTotal),
+      changeCad,
+      changePct,
+      status,
+      topIncreases,
+      topDecreases,
+      frequencySignals,
+      anomalies,
+    };
+  };
+
+  const monthlyByScope = Object.fromEntries(scopes.map((scope) => [scope, toMonthly(rowsByScope[scope])]));
+  const monthlyByTickerByScope = Object.fromEntries(scopes.map((scope) => [scope, toMonthlyByTicker(tickerRowsByScope[scope], tickerCountsByScope[scope])]));
+  const insightsByScope = Object.fromEntries(scopes.map((scope) => [scope, buildInsight(scope)]));
+  const dataQualityByMonth = Array.from(qualityByMonth.values())
+    .map((item) => {
+      const owners = Object.fromEntries(Object.entries(item.owners).map(([owner, value]) => [owner, { ...value, totalCad: roundMoney(value.totalCad) }]));
+      const accounts = Object.fromEntries(Object.entries(item.accounts).map(([account, value]) => [account, { ...value, totalCad: roundMoney(value.totalCad) }]));
+      const missingOwners = ['me', 'spouse'].filter((owner) => !item.owners[owner]?.rows);
+      return {
+        ...item,
+        owners,
+        accounts,
+        ownerCoverageComplete: missingOwners.length === 0,
+        missingOwners,
+      };
+    })
+    .sort((a, b) => a.month.localeCompare(b.month));
+
+  return {
+    monthly: monthlyByScope.family,
+    monthlyByTicker: monthlyByTickerByScope.family,
+    insight: insightsByScope.family,
+    statementImport,
+    ownerLabels: { family: 'Family total', me: 'Shino', spouse: 'Ada', unknown: 'Unknown' },
+    defaultScope: 'family',
+    monthlyByScope,
+    monthlyByTickerByScope,
+    insightsByScope,
+    dataQualityByMonth,
+  };
 };
 
 const macroSignals = () => {
@@ -1177,6 +1628,170 @@ const portfolioTechnicalTickers = () => {
   return Array.from(new Set(tickers));
 };
 
+const portfolioMarketRadarUniverse = (): RadarUniverseItem[] => {
+  const byTicker = new Map<string, RadarUniverseItem>();
+  for (const holding of portfolioAnalysisHoldings()) {
+    const ticker = String(holding.ticker || '').toUpperCase();
+    const yahooTicker = toYahooTicker(ticker, holding.currency || 'CAD');
+    byTicker.set(yahooTicker, {
+      ticker: yahooTicker,
+      displayTicker: ticker.replace(/\.TO$/, ''),
+      name: ticker,
+      sector: 'Current holdings',
+      industry: holding.account_name || 'Wealthsimple holding',
+      region: (holding.currency || 'CAD') === 'USD' ? 'US' : 'CA',
+      benchmark: (holding.currency || 'CAD') === 'USD' ? 'SPY' : 'XIU.TO',
+      source: 'current holdings',
+    });
+  }
+  return Array.from(byTicker.values());
+};
+
+const marketRadarCacheKey = (holdings = portfolioMarketRadarUniverse()) => (
+  `market:radar:v1:${holdings.map((item) => item.ticker).sort().join('|')}:${process.env.MARKET_RADAR_WATCHLIST || ''}:${process.env.MARKET_RADAR_MAX_TICKERS || ''}`
+);
+
+const loadMarketRadarReport = async (refresh = false) => {
+  const holdings = portfolioMarketRadarUniverse();
+  const cacheKey = marketRadarCacheKey(holdings);
+  if (refresh) responseCache.delete(cacheKey);
+  return getCached(
+    cacheKey,
+    12 * 60 * 60 * 1000,
+    () => buildMarketRadarReport(holdings),
+    (value) => value.dataQuality.successful > 0,
+  );
+};
+
+type TickerProfile = {
+  ticker: string;
+  displayTicker: string;
+  companyName: string;
+  exchange: string;
+  region: 'US' | 'CA' | 'Unknown';
+  sector: string;
+  industry: string;
+  summary: string;
+  website: string | null;
+  searchUrl: string;
+  source: string;
+  dataQuality: 'profile' | 'partial' | 'fallback';
+};
+
+const tickerSearchUrl = (ticker: string, name?: string) => {
+  const query = [ticker, name, 'stock company profile'].filter(Boolean).join(' ');
+  return `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+};
+
+const normalizeTickerForProfile = (ticker: string) => {
+  const value = String(ticker || '').trim().toUpperCase();
+  if (!value) return '';
+  if (value.endsWith('.TO')) return value;
+  if (value.includes('-')) return value;
+  return value.replace(/\.(?=[^.]+$)/, '-');
+};
+
+const fetchYahooTickerProfile = async (ticker: string) => {
+  const url = new URL(`https://query2.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(ticker)}`);
+  url.searchParams.set('modules', 'price,summaryProfile,assetProfile');
+  const data = await fetchJson<any>(url.toString());
+  const result = data?.quoteSummary?.result?.[0];
+  if (!result) {
+    const searchUrl = new URL('https://query1.finance.yahoo.com/v1/finance/search');
+    searchUrl.searchParams.set('q', ticker);
+    searchUrl.searchParams.set('quotesCount', '1');
+    searchUrl.searchParams.set('newsCount', '0');
+    const searchData = await fetchJson<any>(searchUrl.toString());
+    const quote = searchData?.quotes?.[0];
+    if (!quote) return null;
+    return {
+      companyName: quote.longname || quote.shortname || quote.symbol || '',
+      exchange: quote.exchDisp || quote.exchange || '',
+      region: ticker.endsWith('.TO') ? 'CA' : 'US',
+      sector: quote.sector || '',
+      industry: quote.industry || '',
+      summary: quote.longname || quote.shortname
+        ? `${quote.longname || quote.shortname} is listed as ${quote.quoteType || 'a security'} on ${quote.exchDisp || quote.exchange || 'its exchange'}.`
+        : '',
+      website: null,
+    };
+  }
+  const price = result.price || {};
+  const profile = result.summaryProfile || result.assetProfile || {};
+  return {
+    companyName: price.longName || price.shortName || price.displayName || '',
+    exchange: price.exchangeName || price.fullExchangeName || price.exchange || '',
+    region: ticker.endsWith('.TO') ? 'CA' : price.marketState ? 'US' : 'Unknown',
+    sector: profile.sector || '',
+    industry: profile.industry || '',
+    summary: profile.longBusinessSummary || '',
+    website: profile.website || null,
+  };
+};
+
+const buildTickerProfile = async (tickerInput: string): Promise<TickerProfile> => {
+  const ticker = normalizeTickerForProfile(tickerInput);
+  if (!ticker) {
+    const searchUrl = tickerSearchUrl('');
+    return {
+      ticker: '',
+      displayTicker: '',
+      companyName: 'Unknown ticker',
+      exchange: '',
+      region: 'Unknown',
+      sector: 'Unknown',
+      industry: 'Unknown',
+      summary: 'No ticker was supplied.',
+      website: null,
+      searchUrl,
+      source: 'fallback',
+      dataQuality: 'fallback',
+    };
+  }
+
+  const holdings = portfolioMarketRadarUniverse();
+  const universe = await getCached(
+    `market:radar-universe:${holdings.map((item) => item.ticker).sort().join('|')}`,
+    12 * 60 * 60 * 1000,
+    () => fetchMarketRadarUniverse(holdings),
+  );
+  const universeHit = universe.find((item) => (
+    item.ticker === ticker ||
+    item.displayTicker.toUpperCase() === ticker.replace(/-/g, '.').replace(/\.TO$/, '') ||
+    item.ticker.replace(/-/g, '.') === ticker.replace(/-/g, '.')
+  ));
+  const profileTicker = universeHit?.ticker || ticker;
+  const displayTicker = universeHit?.displayTicker || profileTicker.replace(/-/g, '.').replace(/\.TO$/, '');
+  const yahoo = await getCached(
+    `ticker-profile:yahoo:${profileTicker}`,
+    24 * 60 * 60 * 1000,
+    () => fetchYahooTickerProfile(profileTicker),
+    (value) => Boolean(value),
+  );
+  const companyName = yahoo?.companyName || universeHit?.name || displayTicker || ticker;
+  const sector = yahoo?.sector || universeHit?.sector || 'Unknown';
+  const industry = yahoo?.industry || universeHit?.industry || 'Unknown';
+  const summary = yahoo?.summary || (
+    universeHit
+      ? `${companyName} is listed in the ${sector} sector and ${industry} industry in this app universe.`
+      : 'No company profile is available from the current local data. Open web search to research this ticker.'
+  );
+  return {
+    ticker: profileTicker,
+    displayTicker,
+    companyName,
+    exchange: yahoo?.exchange || (profileTicker.endsWith('.TO') ? 'Toronto Stock Exchange' : ''),
+    region: (yahoo?.region as TickerProfile['region']) || universeHit?.region || (profileTicker.endsWith('.TO') ? 'CA' : 'US'),
+    sector,
+    industry,
+    summary,
+    website: yahoo?.website || null,
+    searchUrl: tickerSearchUrl(displayTicker, companyName),
+    source: yahoo?.companyName || yahoo?.summary ? 'Yahoo Finance profile' : universeHit ? universeHit.source : 'fallback search',
+    dataQuality: yahoo?.summary ? 'profile' : universeHit ? 'partial' : 'fallback',
+  };
+};
+
 const technicalSignals = async () => {
   const tickers = portfolioTechnicalTickers();
   const fallback = DEFAULT_ANALYSIS_TICKERS;
@@ -1276,6 +1891,522 @@ const getGeminiClient = () => {
   }
 
   return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+};
+
+type AssistantProviderResult = {
+  answer: string;
+  providerUsed: 'local-help' | 'local-model-proxy' | 'direct-gemini';
+  modelUsed: string;
+};
+
+type AssistantMode = 'auto' | 'fast' | 'balanced' | 'deep';
+type AssistantModelCandidate = {
+  provider: 'local-model-proxy' | 'direct-gemini';
+  model: string;
+};
+
+const LOCAL_MODEL_PROXY_URL = process.env.LOCAL_MODEL_PROXY_URL || process.env.HERMES_MODEL_PROXY_URL || 'http://127.0.0.1:11991/v1/chat/completions';
+const LOCAL_MODEL_PROXY_TIMEOUT_MS = Number(process.env.LOCAL_MODEL_PROXY_TIMEOUT_MS || 65000);
+const LOCAL_MODEL_PROXY_PRO_TIMEOUT_MS = Number(process.env.LOCAL_MODEL_PROXY_PRO_TIMEOUT_MS || 190000);
+const LOCAL_MODEL_PROXY_CODEX_TIMEOUT_MS = Number(process.env.LOCAL_MODEL_PROXY_CODEX_TIMEOUT_MS || 610000);
+const ASSISTANT_FAST_MODEL = process.env.ASSISTANT_FAST_MODEL || process.env.LOCAL_MODEL_PROXY_MODEL || process.env.HERMES_MODEL_PROXY_MODEL || 'gemini-3.1-flash-lite';
+const ASSISTANT_FAST_DIRECT_MODEL = process.env.ASSISTANT_FAST_DIRECT_MODEL || process.env.ASSISTANT_DIRECT_FAST_MODEL || 'gemini-2.5-flash';
+const ASSISTANT_BALANCED_MODEL = process.env.ASSISTANT_BALANCED_MODEL || 'gemini-2.5-pro';
+const ASSISTANT_BALANCED_DIRECT_MODEL = process.env.ASSISTANT_BALANCED_DIRECT_MODEL || process.env.ASSISTANT_DIRECT_BALANCED_MODEL || ASSISTANT_BALANCED_MODEL;
+const ASSISTANT_DEEP_MODEL = process.env.ASSISTANT_DEEP_MODEL || 'codex-gpt-5.5';
+const ASSISTANT_CLAUDE_FALLBACK_MODEL = process.env.ASSISTANT_CLAUDE_FALLBACK_MODEL || 'claude-haiku-4.5';
+const ASSISTANT_CLAUDE_DEEP_FALLBACK_MODEL = process.env.ASSISTANT_CLAUDE_DEEP_FALLBACK_MODEL || 'claude-sonnet-4';
+
+const localProxyHealthUrl = () => {
+  try {
+    const url = new URL(LOCAL_MODEL_PROXY_URL);
+    url.pathname = '/health';
+    url.search = '';
+    return url.toString();
+  } catch {
+    return 'http://127.0.0.1:11991/health';
+  }
+};
+
+const assistantTimeoutForModel = (model: string) => {
+  if (model.includes('codex')) return LOCAL_MODEL_PROXY_CODEX_TIMEOUT_MS;
+  if (model.includes('pro') || model.includes('sonnet') || model.includes('opus')) return LOCAL_MODEL_PROXY_PRO_TIMEOUT_MS;
+  return LOCAL_MODEL_PROXY_TIMEOUT_MS;
+};
+
+const normalizeAssistantMode = (mode: unknown): AssistantMode => {
+  if (mode === 'fast' || mode === 'balanced' || mode === 'deep') return mode;
+  return 'auto';
+};
+
+const callHermesLocalModelProxy = async (
+  prompt: string,
+  model: string,
+  fallbackChain: string[] = [],
+): Promise<AssistantProviderResult | null> => {
+  if (String(process.env.LOCAL_MODEL_PROXY_DISABLED || '').toLowerCase() === 'true') {
+    fallbackChain.push(`local-model-proxy:${model}:disabled`);
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), assistantTimeoutForModel(model));
+
+  try {
+    const response = await fetch(LOCAL_MODEL_PROXY_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: 'You are Jin Xiaobao, an educational assistant inside the GET RICH personal finance dashboard.' },
+          { role: 'user', content: prompt },
+        ],
+        max_tokens: 900,
+        temperature: 0.3,
+      }),
+      signal: controller.signal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const message = typeof payload?.message === 'string' ? payload.message : `HTTP ${response.status}`;
+      throw new Error(message);
+    }
+    const answer = payload?.choices?.[0]?.message?.content;
+    if (typeof answer !== 'string' || !answer.trim()) {
+      throw new Error('Local model proxy returned an empty answer.');
+    }
+    fallbackChain.push(`local-model-proxy:${model}:ok`);
+    return {
+      answer: answer.trim(),
+      providerUsed: 'local-model-proxy',
+      modelUsed: model,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    fallbackChain.push(`local-model-proxy:${model}:failed:${message}`);
+    console.warn('Hermes local model proxy unavailable, falling back if possible:', message);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
+const callGeminiAssistant = async (
+  prompt: string,
+  model: string,
+  fallbackChain: string[] = [],
+): Promise<AssistantProviderResult | null> => {
+  const geminiClient = getGeminiClient();
+  if (!geminiClient) {
+    fallbackChain.push(`direct-gemini:${model}:missing-key`);
+    return null;
+  }
+  if (!model.startsWith('gemini-')) {
+    fallbackChain.push(`direct-gemini:${model}:unsupported`);
+    return null;
+  }
+
+  try {
+    const response = await geminiClient.models.generateContent({
+      model,
+      contents: prompt,
+    });
+    const answer = response.text?.trim();
+    if (!answer) {
+      fallbackChain.push(`direct-gemini:${model}:empty`);
+      return null;
+    }
+    fallbackChain.push(`direct-gemini:${model}:ok`);
+    return { answer, providerUsed: 'direct-gemini', modelUsed: model };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    fallbackChain.push(`direct-gemini:${model}:failed:${message}`);
+    console.warn('Direct Gemini assistant call failed:', message);
+    return null;
+  }
+};
+
+const assistantTermHelp: Array<{ keys: string[]; zh: string; en: string }> = [
+  {
+    keys: ['alpha', '阿尔法'],
+    zh: 'Alpha 可以理解成“扣掉大盘/风险因素后，多出来的表现”。如果一个策略涨了，不一定是它厉害，可能只是大盘也涨了；Alpha 想看的就是它有没有真正跑赢该跑赢的基准。',
+    en: 'Alpha means the extra return after accounting for the market or risk factors. It asks: did this strategy add value, or did it simply ride the market?',
+  },
+  {
+    keys: ['rsi', '过热'],
+    zh: 'RSI 是看短期涨跌速度的温度计。太高通常表示价格已经跑得很急，适合警惕追高；但强趋势里 RSI 可以高位停很久，所以它是风险提示，不是卖出指令。',
+    en: 'RSI is a momentum thermometer. A high RSI can warn that price has run too fast, but strong trends can stay hot for a while, so it is a risk flag, not a sell command.',
+  },
+  {
+    keys: ['nav erosion', 'nav 损耗', 'nav损耗'],
+    zh: 'NAV 损耗就是基金净值长期被分红、费用、期权策略或资产下跌慢慢吃掉。高分红 ETF 要看“拿到的分红”是否超过“净值掉的部分”，不然表面收益率会误导。',
+    en: 'NAV erosion is the fund net asset value being worn down by distributions, fees, option strategy drag, or asset losses. For high-yield ETFs, the key is whether distributions exceed the NAV damage.',
+  },
+  {
+    keys: ['drip'],
+    zh: 'DRIP 是把分红自动再买回同一只资产。适合真实收益健康、你还想长期累积的资产；如果 NAV 一直被吃掉，拿现金可能更清醒。',
+    en: 'DRIP reinvests dividends into the same asset. It works best when the real yield is healthy and you want to compound; if NAV keeps eroding, taking cash may be cleaner.',
+  },
+  {
+    keys: ['relative strength', '相对强度', '60d relative', '60日相对'],
+    zh: '相对强度是“它比大盘强不强”。例如 60 日相对强度为正，说明过去 60 个交易日它跑赢了基准；这是找早期强势股/强势板块的核心线索之一。',
+    en: 'Relative strength asks whether it is outperforming the benchmark. Positive 60-day relative strength means it beat the benchmark over roughly the last 60 trading days.',
+  },
+  {
+    keys: ['volume ratio', '放量', '成交量'],
+    zh: '放量表示今天/近期成交量明显高于平时。上涨放量常说明有更多资金参与，但也可能是短线情绪冲高，所以要和突破、板块强度、风险位置一起看。',
+    en: 'Volume expansion means trading activity is above normal. On an up move it can show broader participation, but it can also be short-term excitement, so pair it with breakout and sector context.',
+  },
+  {
+    keys: ['breakout', '突破', '新高'],
+    zh: '突破是价格越过前期关键高点或区间上沿。早期观察里，最有用的是“强板块 + 个股接近/突破新高 + 放量”，但突破后离均线太远就可能过热。',
+    en: 'A breakout is price clearing a prior high or range. The useful early pattern is strong sector + stock near/breaking highs + volume, while a move far above moving averages can be overextended.',
+  },
+  {
+    keys: ['rebalance', '再平衡'],
+    zh: '再平衡就是把组合拉回目标比例。它不是预测行情，而是防止某类资产涨太多后风险变大，或者跌太多后仓位偏离原计划。',
+    en: 'Rebalancing pulls the portfolio back to target weights. It is not a forecast; it keeps risk from drifting too far after some assets rise or fall.',
+  },
+];
+
+const tryLocalAssistantAnswer = (question: string, language: string): AssistantProviderResult | null => {
+  const normalized = question.toLowerCase();
+  const asksDefinition = /什么|啥|解释|意思|定义|what|meaning|explain|define/.test(normalized);
+  if (!asksDefinition && question.length > 120) return null;
+  const match = assistantTermHelp.find((item) => item.keys.some((key) => normalized.includes(key.toLowerCase())));
+  if (!match) return null;
+  return {
+    answer: language === 'zh' ? match.zh : match.en,
+    providerUsed: 'local-help',
+    modelUsed: 'local-dictionary',
+  };
+};
+
+const classifyAssistantRoute = (
+  question: string,
+  pageContext: Record<string, unknown>,
+  requestedMode: AssistantMode,
+) => {
+  if (requestedMode !== 'auto') {
+    return {
+      routeMode: requestedMode,
+      routeReason: requestedMode === 'fast'
+        ? 'User selected fast mode for low-cost quick answers through Gemini 3.1 Flash Lite.'
+        : requestedMode === 'deep'
+          ? 'User selected deep mode, so Codex GPT-5.5 is preferred.'
+          : 'User selected balanced mode for Gemini Pro style analysis.',
+    };
+  }
+
+  const text = question.toLowerCase();
+  const activeView = String(pageContext?.activeView || '').toLowerCase();
+  const tickers = question.match(/\b[A-Z]{1,6}(?:[.-][A-Z]{1,3})?\b/g) || [];
+  const deepPattern = /深度|研究|组合|雷达|板块|风险|策略|量化|早期信号|捕捉|异动|误判|逻辑|market radar|market-radar|sector|portfolio|risk|strategy|quant|early signal|breakout|regime/;
+  const balancedPattern = /对比|为什么|异常|总结|收入|分红|多个|持仓|预测|compare|why|summary|income|dividend|holding|forecast|nav|etf/;
+  const heavyPageQuestion = ['market-radar', 'quant'].includes(activeView)
+    && /研究|组合|板块|风险|策略|量化|早期|捕捉|异动|radar|sector|risk|strategy|quant|early|breakout|signal/.test(text);
+  if (deepPattern.test(text) || heavyPageQuestion) {
+    return { routeMode: 'deep' as AssistantMode, routeReason: 'Auto detected a research/portfolio/radar question, so Codex GPT-5.5 is preferred.' };
+  }
+  if (balancedPattern.test(text) || tickers.length > 1 || question.length > 600) {
+    return { routeMode: 'balanced' as AssistantMode, routeReason: 'Auto detected a multi-field comparison or finance analysis question, so Gemini Pro is preferred.' };
+  }
+  return { routeMode: 'fast' as AssistantMode, routeReason: 'Auto detected a short explanation question, so Gemini 3.1 Flash Lite is preferred.' };
+};
+
+const assistantModelSequence = (routeMode: AssistantMode): AssistantModelCandidate[] => {
+  if (routeMode === 'deep') {
+    return [
+      { provider: 'local-model-proxy', model: ASSISTANT_DEEP_MODEL },
+      { provider: 'local-model-proxy', model: ASSISTANT_BALANCED_MODEL },
+      { provider: 'direct-gemini', model: ASSISTANT_BALANCED_DIRECT_MODEL },
+      { provider: 'local-model-proxy', model: ASSISTANT_CLAUDE_DEEP_FALLBACK_MODEL },
+      { provider: 'local-model-proxy', model: ASSISTANT_FAST_MODEL },
+      { provider: 'direct-gemini', model: ASSISTANT_FAST_DIRECT_MODEL },
+    ];
+  }
+  if (routeMode === 'balanced') {
+    return [
+      { provider: 'local-model-proxy', model: ASSISTANT_BALANCED_MODEL },
+      { provider: 'direct-gemini', model: ASSISTANT_BALANCED_DIRECT_MODEL },
+      { provider: 'local-model-proxy', model: ASSISTANT_FAST_MODEL },
+      { provider: 'direct-gemini', model: ASSISTANT_FAST_DIRECT_MODEL },
+      { provider: 'local-model-proxy', model: ASSISTANT_CLAUDE_FALLBACK_MODEL },
+    ];
+  }
+  return [
+    { provider: 'local-model-proxy', model: ASSISTANT_FAST_MODEL },
+    { provider: 'direct-gemini', model: ASSISTANT_FAST_DIRECT_MODEL },
+    { provider: 'local-model-proxy', model: ASSISTANT_CLAUDE_FALLBACK_MODEL },
+  ];
+};
+
+const callAssistantModels = async (
+  prompt: string,
+  routeMode: AssistantMode,
+  fallbackChain: string[],
+): Promise<AssistantProviderResult | null> => {
+  for (const candidate of assistantModelSequence(routeMode)) {
+    const result = candidate.provider === 'local-model-proxy'
+      ? await callHermesLocalModelProxy(prompt, candidate.model, fallbackChain)
+      : await callGeminiAssistant(prompt, candidate.model, fallbackChain);
+    if (result) return result;
+  }
+  return null;
+};
+
+const getAssistantProviderStatus = async () => {
+  let localProxy: Record<string, unknown> = {
+    url: localProxyHealthUrl(),
+    available: false,
+    services: {},
+  };
+
+  if (String(process.env.LOCAL_MODEL_PROXY_DISABLED || '').toLowerCase() === 'true') {
+    localProxy = { ...localProxy, disabled: true };
+  } else {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2500);
+    try {
+      const response = await fetch(localProxyHealthUrl(), { signal: controller.signal });
+      const payload = await response.json().catch(() => ({}));
+      localProxy = {
+        url: localProxyHealthUrl(),
+        available: response.ok && payload?.status === 'ok',
+        services: payload?.services || {},
+        port: payload?.port || null,
+      };
+    } catch (error) {
+      localProxy = {
+        ...localProxy,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  return {
+    localProxy,
+    directGemini: { configured: Boolean(process.env.GEMINI_API_KEY) },
+    routes: {
+      fast: ASSISTANT_FAST_MODEL,
+      fastDirectFallback: ASSISTANT_FAST_DIRECT_MODEL,
+      balanced: ASSISTANT_BALANCED_MODEL,
+      balancedDirectFallback: ASSISTANT_BALANCED_DIRECT_MODEL,
+      deep: ASSISTANT_DEEP_MODEL,
+      claudeFallback: ASSISTANT_CLAUDE_FALLBACK_MODEL,
+    },
+    policy: 'auto uses local help first, then Hermes Gemini 3.1 Flash Lite for cheap quick answers, Gemini Pro for balanced analysis, and Codex GPT-5.5 for deep research questions.',
+  };
+};
+
+const assistantCad = (value: number, maximumFractionDigits = 0) => new Intl.NumberFormat('en-CA', {
+  style: 'currency',
+  currency: 'CAD',
+  minimumFractionDigits: maximumFractionDigits,
+  maximumFractionDigits,
+}).format(Number(value || 0));
+
+const assistantNeedsFinanceContext = (question: string, pageContext: Record<string, unknown>) => {
+  const text = question.toLowerCase();
+  const activeView = String(pageContext?.activeView || '').toLowerCase();
+  return /dividend|projection|projected|forecast|target|income|portfolio|holding|net worth|statement|profile|分红|预测|目标|到账|收入|持仓|组合|账户|本地|文件|少|差/.test(text)
+    || ['dashboard', 'portfolio', 'spending', 'dividend-windows', 'nav', 'quant'].includes(activeView);
+};
+
+const buildAssistantLocalFinanceContext = async (
+  question: string,
+  pageContext: Record<string, unknown>,
+) => {
+  if (!assistantNeedsFinanceContext(question, pageContext)) {
+    return { used: false, reason: 'Question did not need local finance/profile context.' };
+  }
+
+  const [summary, dividendSummary] = await Promise.all([
+    buildPortfolioSummary(false),
+    Promise.resolve(buildMonthlyDividendSummary()),
+  ]);
+  const projection = summary.dividendProjection;
+  const latestMonth = dividendSummary.insight.latestMonth;
+  const latestActual = dividendSummary.insight.latestTotalCad;
+  const latestTickerRows = dividendSummary.monthlyByTicker.find((item) => item.month === latestMonth)?.tickers || [];
+  const projectionRows = Array.isArray(projection.rows) ? projection.rows : [];
+  const projectionByTicker = new Map<string, {
+    ticker: string;
+    monthlyCad: number;
+    source: string;
+    confidence?: string;
+    statementMonthlyCad?: number;
+    yahooMonthlyCad?: number;
+  }>();
+
+  for (const row of projectionRows) {
+    const ticker = normalizeProjectionTicker(row.ticker);
+    if (!ticker) continue;
+    const current = projectionByTicker.get(ticker) || {
+      ticker,
+      monthlyCad: 0,
+      source: String(row.source || ''),
+      confidence: row.confidence,
+      statementMonthlyCad: 0,
+      yahooMonthlyCad: 0,
+    };
+    current.monthlyCad += Number(row.monthlyCad || 0);
+    current.statementMonthlyCad = Number(current.statementMonthlyCad || 0) + Number(row.statementMonthlyCad || 0);
+    current.yahooMonthlyCad = Number(current.yahooMonthlyCad || 0) + Number(row.yahooMonthlyCad || 0);
+    if (row.source === 'statement_recent_actual') current.source = 'statement_recent_actual';
+    projectionByTicker.set(ticker, current);
+  }
+
+  const comparison = latestTickerRows
+    .map((item) => {
+      const ticker = normalizeProjectionTicker(item.ticker);
+      const projected = projectionByTicker.get(ticker);
+      const actualLatestCad = Number(item.totalCad || 0);
+      const projectedMonthlyCad = Number(projected?.monthlyCad || 0);
+      return {
+        ticker,
+        actualLatestCad: roundMoney(actualLatestCad),
+        projectedMonthlyCad: roundMoney(projectedMonthlyCad),
+        actualMinusProjectedCad: roundMoney(actualLatestCad - projectedMonthlyCad),
+        currentHoldingProjection: Boolean(projected),
+        projectionSource: projected?.source || 'not_in_current_projection',
+        confidence: projected?.confidence || null,
+      };
+    })
+    .sort((a, b) => Math.abs(b.actualMinusProjectedCad) - Math.abs(a.actualMinusProjectedCad));
+
+  const topActualAboveProjection = comparison
+    .filter((item) => item.actualMinusProjectedCad > 1)
+    .sort((a, b) => b.actualMinusProjectedCad - a.actualMinusProjectedCad)
+    .slice(0, 10);
+  const topProjectionAboveActual = comparison
+    .filter((item) => item.actualMinusProjectedCad < -1)
+    .sort((a, b) => a.actualMinusProjectedCad - b.actualMinusProjectedCad)
+    .slice(0, 10);
+
+  const topProjectedRows = projectionRows
+    .filter((row) => Number(row.monthlyCad || 0) > 0)
+    .sort((a, b) => Number(b.monthlyCad || 0) - Number(a.monthlyCad || 0))
+    .slice(0, 15)
+    .map((row) => ({
+      ticker: row.ticker,
+      monthlyCad: roundMoney(Number(row.monthlyCad || 0)),
+      source: row.source,
+      confidence: row.confidence || null,
+      statementMonthlyCad: row.statementMonthlyCad ?? null,
+      yahooMonthlyCad: row.yahooMonthlyCad ?? null,
+    }));
+
+  return {
+    used: true,
+    profileSummary: {
+      netWorthCad: roundMoney(Number(summary.totalMarketValue || 0)),
+      accountCount: Array.isArray(summary.accounts) ? summary.accounts.length : 0,
+      holdingCount: Array.isArray(summary.holdings) ? summary.holdings.length : 0,
+      monthlyTargetCad: summary.passiveIncomeTarget,
+    },
+    dividendProjection: {
+      monthlyCad: projection.monthlyCad,
+      annualCad: projection.annualCad,
+      source: projection.source,
+      dividendPayers: projection.dividendPayers,
+      holdingsCount: projection.holdingsCount,
+      statementBacked: projection.statementBacked,
+      yahooBacked: projection.yahooBacked,
+      noData: projection.noData,
+      statementCoveredMonths: projection.statementCoveredMonths,
+      statementDividendRows: projection.statementDividendRows,
+      topProjectedRows,
+    },
+    actualDividends: {
+      source: 'local investment statements + synced Wealthsimple dividend rows',
+      latestMonth,
+      latestTotalCad: roundMoney(Number(latestActual || 0)),
+      previousMonth: dividendSummary.insight.previousMonth,
+      previousTotalCad: dividendSummary.insight.previousTotalCad,
+      changeCad: dividendSummary.insight.changeCad,
+      changePct: dividendSummary.insight.changePct,
+      topLatestTickers: latestTickerRows.slice(0, 15),
+      statementImport: dividendSummary.statementImport,
+    },
+    dividendGapAnalysis: {
+      actualLatestMonth: latestMonth,
+      actualLatestCad: roundMoney(Number(latestActual || 0)),
+      projectedMonthlyCad: projection.monthlyCad,
+      actualMinusProjectedCad: roundMoney(Number(latestActual || 0) - Number(projection.monthlyCad || 0)),
+      topActualAboveProjection,
+      topProjectionAboveActual,
+      explanation: 'Actual monthly dividend is cash received in the latest statement month. Projected monthly dividend is the current-holdings forward run-rate: recent actual statements first, Yahoo fallback only when there is no recent local statement evidence.',
+    },
+  };
+};
+
+const tryLocalFinanceAssistantAnswer = (
+  question: string,
+  language: string,
+  localContext: Awaited<ReturnType<typeof buildAssistantLocalFinanceContext>>,
+): AssistantProviderResult | null => {
+  if (!localContext.used || !('dividendGapAnalysis' in localContext)) return null;
+  const normalized = question.toLowerCase();
+  const isDividendGapQuestion = /(分红|dividend).*(预测|project|forecast|target|少|差)|(预测|project|forecast).*(分红|dividend|少|差)|为什么.*少|少在哪里|difference|gap/.test(normalized);
+  if (!isDividendGapQuestion) return null;
+
+  const gap = localContext.dividendGapAnalysis;
+  const projection = localContext.dividendProjection;
+  const actual = localContext.actualDividends;
+  const underRows = gap.topActualAboveProjection.slice(0, 6);
+  const overRows = gap.topProjectionAboveActual.slice(0, 4);
+  const underText = underRows.length
+    ? underRows.map((item, index) => `${index + 1}. ${item.ticker}: ${assistantCad(item.actualLatestCad, 2)} actual vs ${assistantCad(item.projectedMonthlyCad, 2)} forecast, gap ${assistantCad(item.actualMinusProjectedCad, 2)}${item.currentHoldingProjection ? '' : ' (not in current-holdings projection)'}`).join('\n')
+    : 'No major actual-above-projection ticker gap.';
+  const overText = overRows.length
+    ? overRows.map((item, index) => `${index + 1}. ${item.ticker}: forecast is ${assistantCad(Math.abs(item.actualMinusProjectedCad), 2)} above latest actual month.`).join('\n')
+    : 'No major offsetting projection-above-actual ticker.';
+
+  if (language === 'zh') {
+    return {
+      providerUsed: 'local-help',
+      modelUsed: 'local-profile-context',
+      answer: [
+        '可以，这个问题应该直接用你的本地 statement 和当前持仓 profile 来回答。',
+        '',
+        `按现在 GET RICH 的数据：${actual.latestMonth} 实际到账分红是 ${assistantCad(gap.actualLatestCad, 2)}，当前持仓预测月分红是 ${assistantCad(gap.projectedMonthlyCad, 2)}。所以预测比最新实际到账少 ${assistantCad(gap.actualMinusProjectedCad, 2)}。`,
+        '',
+        `预测口径是：当前持仓 forward run-rate，优先用本地 statement 最近完整月份 ${projection.statementCoveredMonths?.join(', ') || 'N/A'}，再用 Yahoo 补没有本地记录的新持仓。当前 ${projection.statementBacked} 个 ticker 用 statement 支撑，${projection.yahooBacked} 个 ticker 用 Yahoo fallback。`,
+        '',
+        '具体少在这些地方：',
+        underText,
+        '',
+        '也有一些 ticker 的预测高于最新到账，抵消了一部分差额：',
+        overText,
+        '',
+        '人话版结论：actual 是“这个月现金真的进账了多少”，会包含当月刚到账但你现在可能已经不持有的东西；forecast 是“按当前还持有的资产，未来每月大概能跑多少”。所以两者不应该完全相等。若你想，我可以下一步在首页加一个可切换视图：最新实际到账 vs 当前持仓预测，并把差异 ticker 展开成表。',
+      ].join('\n'),
+    };
+  }
+
+  return {
+    providerUsed: 'local-help',
+    modelUsed: 'local-profile-context',
+    answer: [
+      'Yes. This should be answered from your local statements and current holdings profile.',
+      '',
+      `Current GET RICH data: latest actual received dividend for ${actual.latestMonth} is ${assistantCad(gap.actualLatestCad, 2)}, while current-holdings projected monthly dividend is ${assistantCad(gap.projectedMonthlyCad, 2)}. The forecast is lower by ${assistantCad(gap.actualMinusProjectedCad, 2)}.`,
+      '',
+      `Forecast method: current-holdings forward run-rate, using local statement months ${projection.statementCoveredMonths?.join(', ') || 'N/A'} first, then Yahoo fallback for holdings without local statement evidence. ${projection.statementBacked} tickers are statement-backed and ${projection.yahooBacked} use Yahoo fallback.`,
+      '',
+      'Main actual-above-forecast gaps:',
+      underText,
+      '',
+      'Offsetting forecast-above-actual tickers:',
+      overText,
+      '',
+      'Plain-English conclusion: actual is cash received in the latest month; forecast is what the assets you still hold look likely to generate going forward. They should not always match.',
+    ].join('\n'),
+  };
 };
 
 const getBaseUrl = (req: express.Request) => {
@@ -1448,6 +2579,7 @@ app.post('/api/insights', async (req, res) => {
     topPositiveChanges,
     topNegativeChanges,
     frequencySignals,
+    dataQuality,
   } = req.body ?? {};
 
   if (!selectedMonth || !currentSummary) {
@@ -1471,6 +2603,7 @@ app.post('/api/insights', async (req, res) => {
       `Top positive ticker changes in CAD terms: ${JSON.stringify(topPositiveChanges ?? [])}`,
       `Top negative ticker changes in CAD terms: ${JSON.stringify(topNegativeChanges ?? [])}`,
       `Possible payout frequency changes: ${JSON.stringify(frequencySignals ?? [])}`,
+      `Data quality and owner/account breakdown: ${JSON.stringify(dataQuality ?? currentSummary?.dataQuality ?? null)}`,
     ].join('\n');
 
     const response = await geminiClient.models.generateContent({
@@ -1712,13 +2845,32 @@ app.get('/api/portfolio/summary', async (req, res) => {
 
 app.get('/api/dividend/monthly', (req, res) => {
   try {
-    const { monthly, statementImport } = buildMonthlyDividendSummary();
+    const {
+      monthly,
+      monthlyByTicker,
+      insight,
+      statementImport,
+      ownerLabels,
+      defaultScope,
+      monthlyByScope,
+      monthlyByTickerByScope,
+      insightsByScope,
+      dataQualityByMonth,
+    } = buildMonthlyDividendSummary();
     res.json({
       source: 'actual',
       actualSources: ['investment_statement', 'wealthsimple_sync'],
       needsSync: monthly.length === 0,
       statementImport,
+      ownerLabels,
+      defaultScope,
       monthly,
+      monthlyByTicker,
+      monthlyByScope,
+      monthlyByTickerByScope,
+      insight,
+      insightsByScope,
+      dataQualityByMonth,
     });
   } catch (error) {
     console.error('Error building monthly dividend summary:', error);
@@ -1873,6 +3025,194 @@ app.get('/api/analysis/technical', async (req, res) => {
   } catch (error) {
     console.error('Technical analysis error:', error);
     res.json({ generatedAt: new Date().toISOString(), technicals: [], error: 'Technical indicators are temporarily unavailable.' });
+  }
+});
+
+app.get('/api/market/radar', async (req, res) => {
+  try {
+    res.json(await loadMarketRadarReport(Boolean(req.query.refresh)));
+  } catch (error) {
+    console.error('Market radar error:', error);
+    res.status(500).json({ error: 'Failed to build market radar.' });
+  }
+});
+
+app.get('/api/ticker/profile', async (req, res) => {
+  try {
+    const ticker = typeof req.query.ticker === 'string' ? req.query.ticker : '';
+    res.json(await buildTickerProfile(ticker));
+  } catch (error) {
+    console.error('Ticker profile error:', error);
+    res.status(500).json({ error: 'Failed to build ticker profile.' });
+  }
+});
+
+app.get('/api/assistant/providers', async (_req, res) => {
+  try {
+    res.json(await getAssistantProviderStatus());
+  } catch (error) {
+    console.error('Assistant provider status error:', error);
+    res.status(500).json({ error: 'Failed to inspect assistant providers.' });
+  }
+});
+
+app.post('/api/assistant/chat', async (req, res) => {
+  const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+  const pageContext = req.body?.pageContext || {};
+  const requestedMode = normalizeAssistantMode(req.body?.mode);
+  const latestUserMessage = [...messages].reverse().find((message) => message?.role === 'user')?.content;
+  if (!latestUserMessage || typeof latestUserMessage !== 'string') {
+    return res.status(400).json({ error: 'Missing user question.' });
+  }
+
+  const explicitTicker = typeof req.body?.selectedTicker === 'string' ? req.body.selectedTicker : '';
+  const inferredTicker = explicitTicker || latestUserMessage.match(/\b[A-Z]{1,6}(?:[.-][A-Z]{1,3})?\b/)?.[0] || '';
+  const profile = inferredTicker ? await buildTickerProfile(inferredTicker) : null;
+  const radar = ['market-radar', 'quant'].includes(String(pageContext?.activeView || ''))
+    ? await loadMarketRadarReport(false)
+    : null;
+  const compactRadar = radar ? {
+    topCandidates: radar.candidates.slice(0, 8).map((item) => ({
+      ticker: item.displayTicker,
+      company: item.name,
+      sector: item.sector,
+      stage: item.stage,
+      score: item.score,
+      relative60d: item.relative60d,
+      volumeRatio: item.volumeRatio,
+      reasons: item.reasons.slice(0, 2),
+      risks: item.risks.slice(0, 2),
+    })),
+    overextended: radar.overextended.slice(0, 5).map((item) => ({
+      ticker: item.displayTicker,
+      company: item.name,
+      sector: item.sector,
+      score: item.score,
+      risks: item.risks.slice(0, 2),
+    })),
+  } : null;
+
+  try {
+    const language = pageContext?.language === 'zh' ? 'zh' : 'en';
+    const route = classifyAssistantRoute(latestUserMessage, pageContext, requestedMode);
+    const fallbackChain: string[] = [];
+    const localFinanceContext = await buildAssistantLocalFinanceContext(latestUserMessage, pageContext);
+    const localFinanceAnswer = requestedMode !== 'deep'
+      ? tryLocalFinanceAssistantAnswer(latestUserMessage, language, localFinanceContext)
+      : null;
+    if (localFinanceAnswer) {
+      fallbackChain.push('local-help:local-profile-context:ok');
+      return res.json({
+        answer: localFinanceAnswer.answer,
+        providerUsed: localFinanceAnswer.providerUsed,
+        modelUsed: localFinanceAnswer.modelUsed,
+        provider: localFinanceAnswer.providerUsed,
+        model: localFinanceAnswer.modelUsed,
+        requestedMode,
+        routeMode: 'fast',
+        routeReason: 'Answered directly from local GET RICH statements, dividend projection rows, and current holdings profile.',
+        fallbackChain,
+        usedContext: {
+          activeView: pageContext?.activeView || null,
+          selectedTicker: profile?.displayTicker || null,
+          usedRadar: Boolean(compactRadar),
+          usedLocalFinanceContext: Boolean(localFinanceContext.used),
+        },
+        guardrails: [
+          'Educational explanation only.',
+          'No direct buy/sell instruction.',
+          'Uses local statements and app profile context first; open web search for outside facts.',
+        ],
+      });
+    }
+
+    const localAnswer = requestedMode !== 'deep'
+      ? tryLocalAssistantAnswer(latestUserMessage, language)
+      : null;
+
+    if (localAnswer) {
+      fallbackChain.push('local-help:local-dictionary:ok');
+      return res.json({
+        answer: localAnswer.answer,
+        providerUsed: localAnswer.providerUsed,
+        modelUsed: localAnswer.modelUsed,
+        provider: localAnswer.providerUsed,
+        model: localAnswer.modelUsed,
+        requestedMode,
+        routeMode: 'fast',
+        routeReason: 'Matched a built-in beginner glossary term, so no paid model call was needed.',
+        fallbackChain,
+        usedContext: {
+          activeView: pageContext?.activeView || null,
+          selectedTicker: profile?.displayTicker || null,
+          usedRadar: Boolean(compactRadar),
+          usedLocalFinanceContext: Boolean(localFinanceContext.used),
+        },
+        guardrails: [
+          'Educational explanation only.',
+          'No direct buy/sell instruction.',
+          'Uses app context first; open web search for outside facts.',
+        ],
+      });
+    }
+
+    const prompt = [
+      'You are Jin Xiaobao inside the GET RICH personal finance dashboard.',
+      'Your job is educational explanation, not investment advice.',
+      'Never tell the user to buy, sell, or hold as a directive.',
+      'If the user asks for a trade decision, explain the visible signals, risks, and what to research next.',
+      'Use only the supplied app context. If outside research is needed, tell the user to open the ticker search link.',
+      'Answer in the same language as the user, with plain wording for a beginner.',
+      'Keep ordinary answers concise. For deep mode, give a structured learning path and explain uncertainty.',
+      '',
+      `Requested assistant mode: ${requestedMode}`,
+      `Selected route mode: ${route.routeMode}`,
+      `Route reason: ${route.routeReason}`,
+      `Page context: ${JSON.stringify(pageContext)}`,
+      `Selected/inferred ticker profile: ${JSON.stringify(profile)}`,
+      `Market radar context: ${JSON.stringify(compactRadar)}`,
+      `Local GET RICH finance/profile context: ${JSON.stringify(localFinanceContext)}`,
+      `Recent messages: ${JSON.stringify(messages.slice(-8))}`,
+      '',
+      `User question: ${latestUserMessage}`,
+    ].join('\n');
+
+    const modelResult = await callAssistantModels(prompt, route.routeMode, fallbackChain);
+    if (!modelResult) {
+      return res.status(400).json({
+        error: 'No assistant model provider is available.',
+        setup: 'Start the Hermes local model proxy on 127.0.0.1:11991 or set GEMINI_API_KEY in .env.local.',
+        requestedMode,
+        routeMode: route.routeMode,
+        routeReason: route.routeReason,
+        fallbackChain,
+      });
+    }
+    res.json({
+      answer: modelResult.answer,
+      providerUsed: modelResult.providerUsed,
+      modelUsed: modelResult.modelUsed,
+      provider: modelResult.providerUsed,
+      model: modelResult.modelUsed,
+      requestedMode,
+      routeMode: route.routeMode,
+      routeReason: route.routeReason,
+      fallbackChain,
+      usedContext: {
+        activeView: pageContext?.activeView || null,
+        selectedTicker: profile?.displayTicker || null,
+        usedRadar: Boolean(compactRadar),
+        usedLocalFinanceContext: Boolean(localFinanceContext.used),
+      },
+      guardrails: [
+        'Educational explanation only.',
+        'No direct buy/sell instruction.',
+        'Uses local statements and app profile context first when relevant; open web search for outside facts.',
+      ],
+    });
+  } catch (error) {
+    console.error('Assistant chat error:', error);
+    res.status(500).json({ error: 'Failed to answer with Jin Xiaobao.' });
   }
 });
 
@@ -2377,6 +3717,112 @@ type StatementSource = {
 type PdfRow = { line: string; items: Array<{ x: number; str: string }> };
 
 const SPENDING_DIR = 'F:/MyFinanceTool/FinanceData/Spending';
+const STATEMENT_DOWNLOADER_CONFIG_PATH = path.join(APP_DATA_DIR, 'statement-downloader-config.json');
+
+type StatementDownloaderConfig = {
+  destinationFolder?: string;
+  lastUpdatedAt?: string;
+};
+
+const statementKnownFolders = () => [
+  {
+    id: 'wealthsimple-investment',
+    label: 'Wealthsimple investment statements',
+    path: INVESTMENT_STATEMENT_DIR,
+    kind: 'investment',
+    importFlow: 'dividend_statements',
+  },
+  {
+    id: 'spending-credit-card',
+    label: 'Spending - credit card statements',
+    path: path.join(SPENDING_DIR, 'credit card'),
+    kind: 'spending',
+    importFlow: 'spending_credit_card',
+  },
+  {
+    id: 'spending-chequing',
+    label: 'Spending - chequing statements',
+    path: path.join(SPENDING_DIR, 'chequing account'),
+    kind: 'spending',
+    importFlow: 'spending_chequing',
+  },
+  {
+    id: 'spending-root',
+    label: 'Spending root',
+    path: SPENDING_DIR,
+    kind: 'spending',
+    importFlow: 'spending_all',
+  },
+];
+
+const defaultStatementDownloadFolder = () => {
+  const existing = statementKnownFolders().find((item) => {
+    try {
+      return fs.existsSync(item.path) && fs.statSync(item.path).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  if (existing) return existing.path;
+  return path.join(process.env.USERPROFILE || process.env.HOME || APP_DATA_DIR, 'Downloads', 'GET RICH Statements');
+};
+
+const readStatementDownloaderConfig = (): StatementDownloaderConfig => {
+  try {
+    const raw = fs.readFileSync(STATEMENT_DOWNLOADER_CONFIG_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as StatementDownloaderConfig;
+    return {
+      destinationFolder: typeof parsed.destinationFolder === 'string' ? parsed.destinationFolder : defaultStatementDownloadFolder(),
+      lastUpdatedAt: typeof parsed.lastUpdatedAt === 'string' ? parsed.lastUpdatedAt : undefined,
+    };
+  } catch {
+    return { destinationFolder: defaultStatementDownloadFolder() };
+  }
+};
+
+const saveStatementDownloaderConfig = (config: StatementDownloaderConfig) => {
+  const destinationFolder = String(config.destinationFolder || '').trim() || defaultStatementDownloadFolder();
+  fs.mkdirSync(destinationFolder, { recursive: true });
+  fs.mkdirSync(path.dirname(STATEMENT_DOWNLOADER_CONFIG_PATH), { recursive: true });
+  const saved = {
+    destinationFolder,
+    lastUpdatedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(STATEMENT_DOWNLOADER_CONFIG_PATH, JSON.stringify(saved, null, 2), 'utf8');
+  return saved;
+};
+
+app.get('/api/statement-downloader/config', (_req, res) => {
+  try {
+    res.json({
+      config: readStatementDownloaderConfig(),
+      knownFolders: statementKnownFolders(),
+      safety: {
+        storesPasswords: false,
+        loginMode: 'user-controlled',
+        twoFactorMode: 'user-controlled',
+      },
+    });
+  } catch (error) {
+    console.error('Statement downloader config error:', error);
+    res.status(500).json({ error: 'Failed to read statement downloader config.' });
+  }
+});
+
+app.post('/api/statement-downloader/config', (req, res) => {
+  try {
+    const destinationFolder = String(req.body?.destinationFolder || '').trim();
+    if (!destinationFolder) {
+      return res.status(400).json({ error: 'destinationFolder is required.' });
+    }
+    const saved = saveStatementDownloaderConfig({ destinationFolder });
+    res.json({ ok: true, config: saved, knownFolders: statementKnownFolders() });
+  } catch (error) {
+    console.error('Statement downloader save error:', error);
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to save statement downloader config.' });
+  }
+});
+
 const MONTH_INDEX: Record<string, number> = {
   JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6,
   JUL: 7, AUG: 8, SEP: 9, SEPT: 9, OCT: 10, NOV: 11, DEC: 12,
