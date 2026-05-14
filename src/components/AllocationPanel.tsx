@@ -18,6 +18,7 @@ import {
 import { Target } from 'lucide-react';
 import type { RebalanceItem, TargetAllocation } from '../engine/types';
 import InfoTip from './InfoTip';
+import TickerHoverCard from './TickerHoverCard';
 
 const panelSx = { bgcolor: '#1e293b', borderRadius: 2, border: '1px solid #334155', color: '#e2e8f0' };
 const borderColor = '#334155';
@@ -110,7 +111,7 @@ export default function AllocationPanel({ useV2 = false }: { useV2?: boolean }) 
           <Target size={22} color="#38bdf8" />
           <Box>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-              <Typography variant="h6" sx={{ color: '#f8fafc', fontWeight: 700 }}>Allocation Targets {useV2 ? '(V2 Preview)' : ''}</Typography>
+              <Typography variant="h6" sx={{ color: '#f8fafc', fontWeight: 700 }}>Allocation Targets</Typography>
               <InfoTip content="目标配置与实际组合的对比。偏离超过阈值将触发BUY/SELL/HOLD信号。定期再平衡可以维持风险水平并利用税收亏损收割机会。" title="Allocation Targets" />
             </Box>
             <Typography variant="body2" sx={{ color: '#94a3b8' }}>Portfolio drift against target allocations.</Typography>
@@ -139,7 +140,19 @@ export default function AllocationPanel({ useV2 = false }: { useV2?: boolean }) 
                     const status = statusFor(plan);
                     return (
                       <TableRow key={target.ticker}>
-                        <TableCell sx={{ color: '#f8fafc', borderColor, fontWeight: 700 }}>{target.ticker}</TableCell>
+                        <TableCell sx={{ color: '#f8fafc', borderColor, fontWeight: 700 }}>
+                          <TickerHoverCard
+                            ticker={target.ticker}
+                            variant="table"
+                            snapshot={{
+                              stage: status,
+                              score: plan ? Math.abs(plan.drift_pct) : 0,
+                              reasons: plan
+                                ? [`Current ${plan.current_pct.toFixed(1)}% / Target ${plan.target_pct.toFixed(1)}% / Drift ${plan.drift_pct.toFixed(1)}%`]
+                                : [`Target ${target.target_pct.toFixed(1)}%`],
+                            }}
+                          />
+                        </TableCell>
                         <TableCell sx={{ color: '#cbd5e1', borderColor }}>{plan ? `${plan.current_pct.toFixed(1)}%` : '-'}</TableCell>
                         <TableCell sx={{ borderColor }}>
                           <TextField
@@ -182,7 +195,15 @@ export default function AllocationPanel({ useV2 = false }: { useV2?: boolean }) 
                 {rebalance.map((item) => (
                   <Box key={item.ticker} sx={{ border: `1px solid ${borderColor}`, borderRadius: 2, p: 2, bgcolor: '#0f172a' }}>
                     <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 2 }}>
-                      <Typography sx={{ color: '#f8fafc', fontWeight: 800 }}>{item.ticker}</Typography>
+                      <TickerHoverCard
+                        ticker={item.ticker}
+                        variant="table"
+                        snapshot={{
+                          stage: item.action,
+                          score: Math.abs(item.drift_pct),
+                          reasons: [`Drift ${item.drift_pct.toFixed(1)}% / Target ${item.target_pct.toFixed(1)}%`],
+                        }}
+                      />
                       <Chip label={item.action} size="small" sx={{ bgcolor: `${actionColor(item.action)}22`, color: actionColor(item.action), fontWeight: 700, textTransform: 'capitalize' }} />
                     </Box>
                     <Typography variant="body2" sx={{ color: '#94a3b8', mt: 1 }}>

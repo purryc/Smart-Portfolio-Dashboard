@@ -17,7 +17,7 @@
   },
   "build": {
     "appId": "com.local.dividenddashboard",
-    "productName": "Dividend Dashboard",
+    "productName": "GET RICH",
     "directories": {
       "output": "release"
     },

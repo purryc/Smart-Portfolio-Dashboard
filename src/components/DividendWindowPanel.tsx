@@ -17,6 +17,7 @@ import {
 import { Calendar, ChevronLeft, ChevronRight, List, RefreshCw } from 'lucide-react';
 import type { DividendWindow } from '../engine/types';
 import InfoTip from './InfoTip';
+import TickerHoverCard from './TickerHoverCard';
 
 const panelSx = { bgcolor: '#1e293b', borderRadius: 2, border: '1px solid #334155', color: '#e2e8f0' };
 const borderColor = '#334155';
@@ -176,7 +177,16 @@ export default function DividendWindowPanel() {
               <TableBody>
                 {sortedWindows.map((window) => (
                   <TableRow key={`${window.ticker}-${window.ex_div_date}-${window.payment_date}`}>
-                    <TableCell sx={{ color: '#f8fafc', borderColor, fontWeight: 700 }}>{window.ticker}</TableCell>
+                    <TableCell sx={{ color: '#f8fafc', borderColor, fontWeight: 700 }}>
+                      <TickerHoverCard
+                        ticker={window.ticker}
+                        variant="table"
+                        snapshot={{
+                          stage: window.status,
+                          reasons: [`Ex ${dateText(window.ex_div_date)} / Pay ${dateText(window.payment_date)}`],
+                        }}
+                      />
+                    </TableCell>
                     <TableCell sx={{ color: '#cbd5e1', borderColor }}>{dateText(window.ex_div_date)}</TableCell>
                     <TableCell sx={{ color: '#cbd5e1', borderColor }}>{dateText(window.record_date)}</TableCell>
                     <TableCell sx={{ color: '#cbd5e1', borderColor }}>{dateText(window.payment_date)}</TableCell>
@@ -221,8 +231,9 @@ export default function DividendWindowPanel() {
                     <div className="mb-2 text-sm font-bold text-slate-200">{date.getDate()}</div>
                     <div className="space-y-1">
                       {events.slice(0, 4).map((event, index) => (
-                        <div key={`${event.ticker}-${event.label}-${index}`} className={`truncate rounded border px-1.5 py-1 text-[11px] font-bold ${event.tone}`}>
-                          {event.ticker} {event.label}
+                        <div key={`${event.ticker}-${event.label}-${index}`} className={`flex min-w-0 items-center gap-1 rounded border px-1.5 py-1 text-[11px] font-bold ${event.tone}`}>
+                          <TickerHoverCard ticker={event.ticker} variant="compact" className="min-w-0" snapshot={{ stage: event.label }} />
+                          <span className="shrink-0">{event.label}</span>
                         </div>
                       ))}
                       {events.length > 4 && <div className="text-[11px] text-slate-500">+{events.length - 4} more</div>}

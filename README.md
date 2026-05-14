@@ -1,6 +1,6 @@
-# Dividend Dashboard
+# GET RICH
 
-A React + Express dashboard for importing brokerage CSV statements, identifying dividend transactions, and summarizing totals in CAD and USD.
+A React + Express finance learning dashboard for importing statements, explaining tickers, tracking dividends, and summarizing income, spending, and portfolio signals.
 
 ## What it does
 
@@ -54,7 +54,7 @@ If you prefer an unpacked folder version instead of a single EXE:
 1. Run:
    `npm run dist:unpacked`
 2. Open:
-   `release/win-unpacked/Dividend Dashboard.exe`
+   `release/win-unpacked/GET RICH.exe`
 
 For the portable EXE, place your `.env.local` next to the generated EXE if you want the packaged app to read local Google OAuth settings.
 

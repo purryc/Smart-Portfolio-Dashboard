@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, CheckCircle2, RefreshCw, Users, Wallet } from 'lucide-react';
 import InfoTip from './InfoTip';
+import TickerHoverCard from './TickerHoverCard';
 
 interface Holding {
   holding_key?: string;
@@ -217,7 +218,19 @@ export default function WealthsimplePanel() {
                   <tr key={holding.holding_key || `${holding.account_id || holding.account_name}:${holding.security_id || holding.ticker}`} className="hover:bg-slate-50">
                     <td className="px-6 py-4 font-semibold text-slate-700">{ownerLabel(holding.owner)}</td>
                     <td className="px-6 py-4 text-slate-700">{holding.account_name || holding.account_id || '-'}</td>
-                    <td className="px-6 py-4 font-semibold text-slate-950">{holding.ticker}</td>
+                    <td className="px-6 py-4">
+                      <TickerHoverCard
+                        ticker={holding.ticker}
+                        variant="table"
+                        snapshot={{
+                          stage: holding.account_name || holding.account_id || holding.source,
+                          score: Number(holding.market_value || 0),
+                          reasons: [
+                            `${holding.shares.toLocaleString(undefined, { maximumFractionDigits: 4 })} shares / ${holding.market_value ? money(holding.market_value, holding.currency) : '-'}`,
+                          ],
+                        }}
+                      />
+                    </td>
                     <td className="px-6 py-4 text-right">{holding.shares.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
                     <td className="px-6 py-4 text-right">{holding.market_value ? money(holding.market_value, holding.currency) : '-'}</td>
                     <td className="px-6 py-4 text-right">{holding.allocation_target ? `${holding.allocation_target}%` : '-'}</td>

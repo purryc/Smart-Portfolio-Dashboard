@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight, Plus, RefreshCw } from 'lucide-react';
+import TickerHoverCard from './TickerHoverCard';
 
 interface DividendEvent {
   id: string;
@@ -346,7 +347,7 @@ export default function DividendCalendar({ onRefresh }: DividendCalendarProps) {
                   {dayItems.slice(0, mode === 'week' ? 8 : 4).map((item) => (
                     <div key={item.id} className={`rounded-lg border px-2 py-1 text-xs leading-4 ${typeStyles[item.type]}`}>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold">{item.ticker}</span>
+                        <TickerHoverCard ticker={item.ticker} variant="compact" snapshot={{ stage: typeLabels[item.type] }} />
                         <span>{typeLabels[item.type]}</span>
                       </div>
                       {item.estimatedPayout !== null && (item.type === 'payment' || item.type === 'ex') && (
@@ -386,7 +387,16 @@ export default function DividendCalendar({ onRefresh }: DividendCalendarProps) {
               <tbody className="divide-y divide-slate-100">
                 {upcomingStrategies.map((item) => (
                   <tr key={item.id} className="hover:bg-slate-50">
-                    <td className="px-6 py-4 font-semibold text-slate-950">{item.ticker}</td>
+                    <td className="px-6 py-4">
+                      <TickerHoverCard
+                        ticker={item.ticker}
+                        variant="table"
+                        snapshot={{
+                          stage: 'Dividend',
+                          reasons: [`Ex ${formatShort(item.ex_dividend_date)} / Payment ${formatShort(item.payment_date)}`],
+                        }}
+                      />
+                    </td>
                     <td className="whitespace-nowrap px-6 py-4">{item.record_date ? formatShort(item.record_date) : '-'}</td>
                     <td className="whitespace-nowrap px-6 py-4">
                       <span className="font-medium text-amber-700">{formatShort(item.ex_dividend_date)}</span>

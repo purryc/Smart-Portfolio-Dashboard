@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, CheckCircle2, Calendar, RefreshCw } from 'lucide-react';
 import InfoTip from './InfoTip';
+import TickerHoverCard from './TickerHoverCard';
 
 interface TradeSchedule {
   id: string;
@@ -318,7 +319,16 @@ export default function TradeScheduleManager({ isCalendarAuthed = false }: Trade
                         {schedule.action}
                       </span>
                     </td>
-                    <td className="whitespace-nowrap px-6 py-4 font-semibold text-slate-900">{schedule.ticker}</td>
+                    <td className="whitespace-nowrap px-6 py-4">
+                      <TickerHoverCard
+                        ticker={schedule.ticker}
+                        variant="table"
+                        snapshot={{
+                          stage: schedule.action,
+                          reasons: [`${schedule.action} ${schedule.quantity} on ${formatDate(schedule.planned_date)}`],
+                        }}
+                      />
+                    </td>
                     <td className="whitespace-nowrap px-6 py-4">{schedule.quantity}</td>
                     <td className="whitespace-nowrap px-6 py-4">
                       {schedule.target_price ? `$${schedule.target_price.toFixed(2)}` : '-'}

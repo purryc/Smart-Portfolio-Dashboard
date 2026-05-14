@@ -19,6 +19,7 @@ import {
 import { Signal, X } from 'lucide-react';
 import type { BfiScore } from '../engine/types';
 import InfoTip from './InfoTip';
+import TickerHoverCard from './TickerHoverCard';
 
 const panelSx = { bgcolor: '#1e293b', borderRadius: 2, border: '1px solid #334155', color: '#e2e8f0' };
 const borderColor = '#334155';
@@ -67,7 +68,7 @@ export default function BfiPanel({ useV2 = false }: { useV2?: boolean }) {
           <Signal size={22} color="#38bdf8" />
           <Box>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-              <Typography variant="h6" sx={{ color: '#f8fafc', fontWeight: 700 }}>BFI Scores {useV2 ? '(V2 Preview)' : ''}</Typography>
+              <Typography variant="h6" sx={{ color: '#f8fafc', fontWeight: 700 }}>BFI Scores</Typography>
               <InfoTip content="BFI蝴蝶效应指数衡量每只ETF对22个宏观经济因子的敏感度。评分范围从-10（看空）到+10（看多），基于286个系数的敏感度矩阵计算得出。评分越高表示该ETF在当前宏观环境下预期表现越好。" title="BFI Scores" />
             </Box>
             <Typography variant="body2" sx={{ color: '#94a3b8' }}>Butterfly factor impact by holding and watchlist ticker.</Typography>
@@ -96,7 +97,17 @@ export default function BfiPanel({ useV2 = false }: { useV2?: boolean }) {
                     onClick={() => setSelected(score)}
                     sx={{ cursor: 'pointer', '&:hover': { bgcolor: '#273449' } }}
                   >
-                    <TableCell sx={{ color: '#f8fafc', borderColor, fontWeight: 700 }}>{score.ticker}</TableCell>
+                    <TableCell sx={{ color: '#f8fafc', borderColor, fontWeight: 700 }}>
+                      <TickerHoverCard
+                        ticker={score.ticker}
+                        variant="table"
+                        snapshot={{
+                          stage: 'BFI',
+                          score: score.overall_score,
+                          reasons: [`Overall BFI score ${score.overall_score.toFixed(2)} across ${score.breakdown?.length ?? 0} factors.`],
+                        }}
+                      />
+                    </TableCell>
                     <TableCell sx={{ borderColor }}>
                       <Chip
                         label={score.overall_score.toFixed(2)}
@@ -123,7 +134,15 @@ export default function BfiPanel({ useV2 = false }: { useV2?: boolean }) {
           <Box sx={{ p: 3 }}>
             <Box sx={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', mb: 2 }}>
               <Box>
-                <Typography variant="h6" sx={{ color: '#f8fafc', fontWeight: 800 }}>{selected.ticker}</Typography>
+                <TickerHoverCard
+                  ticker={selected.ticker}
+                  variant="table"
+                  snapshot={{
+                    stage: 'BFI',
+                    score: selected.overall_score,
+                    reasons: [`Overall BFI score ${selected.overall_score.toFixed(2)} across ${selected.breakdown?.length ?? 0} factors.`],
+                  }}
+                />
                 <Typography variant="body2" sx={{ color: '#94a3b8' }}>Factor-by-factor BFI breakdown</Typography>
               </Box>
               <IconButton onClick={() => setSelected(null)} sx={{ color: '#cbd5e1' }}><X size={18} /></IconButton>

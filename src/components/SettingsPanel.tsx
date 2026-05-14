@@ -2,6 +2,7 @@ import React from 'react';
 import { Database, Folder, Link2, Settings } from 'lucide-react';
 import FileWatcherConfig from './FileWatcherConfig';
 import WealthsimpleLinkPanel from './WealthsimpleLinkPanel';
+import StatementDownloaderPanel from './StatementDownloaderPanel';
 import InfoTip from './InfoTip';
 import { useLanguage } from '../i18n';
 
@@ -34,6 +35,7 @@ export default function SettingsPanel() {
       </section>
 
       <FileWatcherConfig />
+      <StatementDownloaderPanel />
       <WealthsimpleLinkPanel />
     </div>
   );

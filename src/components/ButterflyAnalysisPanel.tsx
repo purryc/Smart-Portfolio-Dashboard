@@ -3,6 +3,7 @@ import { Alert, Box, Button, Card, CardContent, Chip, CircularProgress, Typograp
 import { DollarSign, RefreshCw, Signal, TrendingDown, TrendingUp } from 'lucide-react';
 import type { BfiScore, MacroSignal, PortfolioHealth } from '../engine/types';
 import InfoTip from './InfoTip';
+import TickerHoverCard from './TickerHoverCard';
 
 const panelSx = { bgcolor: '#1e293b', borderRadius: 2, border: '1px solid #334155', color: '#e2e8f0' };
 const tileSx = { bgcolor: '#0f172a', border: '1px solid #334155', borderRadius: 2, p: 2 };
@@ -74,7 +75,15 @@ export default function ButterflyAnalysisPanel() {
       {items.map((score) => (
         <Box key={score.ticker} sx={{ ...tileSx, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2 }}>
           <Box>
-            <Typography sx={{ color: '#f8fafc', fontWeight: 800 }}>{score.ticker}</Typography>
+            <TickerHoverCard
+              ticker={score.ticker}
+              variant="table"
+              snapshot={{
+                stage: 'BFI',
+                score: score.overall_score,
+                reasons: [`Overall BFI score ${score.overall_score.toFixed(2)} across ${score.breakdown.length} macro factors.`],
+              }}
+            />
             <Typography variant="body2" sx={{ color: '#94a3b8' }}>{score.breakdown.length} macro factors</Typography>
           </Box>
           <Chip

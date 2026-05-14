@@ -3,6 +3,7 @@ export type ViewMode =
   | 'bfi'
   | 'quant'
   | 'macro'
+  | 'market-radar'
   | 'cc-nav'
   | 'windows'
   | 'spending'
@@ -19,6 +20,7 @@ export const VIEW_LABELS: Record<ViewMode, string> = {
   bfi: 'BFI Scores',
   quant: 'Quant Economy',
   macro: 'Macro Signals',
+  'market-radar': 'Market Radar',
   'cc-nav': 'NAV Analysis',
   windows: 'Dividend Windows',
   spending: 'Spending',

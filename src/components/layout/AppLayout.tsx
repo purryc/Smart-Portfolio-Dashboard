@@ -1,5 +1,6 @@
 import React, { ReactNode, useEffect, useState } from 'react';
 import { CheckCircle2, RefreshCw } from 'lucide-react';
+import AskCoachPanel from '../AskCoachPanel';
 import Sidebar from './Sidebar';
 import type { ViewMode } from './types';
 import { useLanguage, type Language } from '../../i18n';
@@ -18,6 +19,7 @@ const viewLabelKey: Record<ViewMode, string> = {
   bfi: 'bfiScores',
   quant: 'quantEconomy',
   macro: 'macroSignals',
+  'market-radar': 'marketRadar',
   'cc-nav': 'navAnalysis',
   windows: 'dividendWindows',
   spending: 'spending',
@@ -83,6 +85,7 @@ export default function AppLayout({
         <main className="dashboard-dark p-4 lg:p-6">
           <div className="mx-auto max-w-[1500px]">{children}</div>
         </main>
+        <AskCoachPanel activeView={activeView} />
       </div>
     </div>
   );

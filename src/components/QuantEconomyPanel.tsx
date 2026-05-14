@@ -8,6 +8,7 @@ import {
   Gauge,
   GitBranch,
   Layers,
+  Radar,
   RefreshCw,
   ShieldCheck,
   Sigma,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import InfoTip from './InfoTip';
+import TickerHoverCard from './TickerHoverCard';
 import { useLanguage } from '../i18n';
 
 interface FactorDefinition {
@@ -55,6 +57,18 @@ interface MacroSignal {
   data?: { question?: string; label?: string; volume?: number };
 }
 
+interface MarketRadarCandidate {
+  ticker: string;
+  displayTicker: string;
+  sector: string;
+  stage: 'early_watch' | 'breakout_confirmed' | 'pullback_in_leader' | 'overextended' | 'data_insufficient';
+  score: number;
+  relative60d: number;
+  volumeRatio: number;
+  reasons: string[];
+  reasonsZh: string[];
+}
+
 interface QuantData {
   factors: FactorDefinition[];
   insights: Insight[];
@@ -82,6 +96,7 @@ const sourceTone: Record<string, string> = {
 export default function QuantEconomyPanel() {
   const { t, language } = useLanguage();
   const [data, setData] = useState<QuantData | null>(null);
+  const [radarCandidates, setRadarCandidates] = useState<MarketRadarCandidate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -119,8 +134,20 @@ export default function QuantEconomyPanel() {
     }
   };
 
+  const loadRadar = async () => {
+    try {
+      const response = await fetch('/api/market/radar');
+      const payload = await response.json();
+      if (!response.ok) return;
+      setRadarCandidates(Array.isArray(payload.candidates) ? payload.candidates.slice(0, 5) : []);
+    } catch {
+      setRadarCandidates([]);
+    }
+  };
+
   useEffect(() => {
     void load();
+    void loadRadar();
   }, []);
 
   const summary = useMemo(() => {
@@ -220,6 +247,59 @@ export default function QuantEconomyPanel() {
       </section>
 
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-4">
+        <div className="rounded-lg border border-slate-700 bg-slate-800 p-5 xl:col-span-4">
+          <div className="mb-4 flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="rounded-lg bg-cyan-400/10 p-2 text-cyan-300"><Radar className="h-5 w-5" /></div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-lg font-bold text-slate-50">{language === 'zh' ? '市场异动雷达 Top 5' : 'Market Radar Top 5'}</h3>
+                  <InfoTip
+                    title={language === 'zh' ? '为什么放在量化助手里？' : 'Why here?'}
+                    content={language === 'zh' ? '量化助手先给你研究线索：强板块、相对强度、放量和突破。这里不是买入建议，只是提醒你“值得打开研究”。' : 'Quant Coach starts with research leads: strong sectors, relative strength, volume, and breakouts. These are not buy orders.'}
+                  />
+                </div>
+                <p className="mt-1 text-sm text-slate-400">{language === 'zh' ? '偏早期观察风格，帮助你学习哪些信号可能出现在“起飞”前。' : 'Early-watch style signals for learning what can appear before major moves.'}</p>
+              </div>
+            </div>
+          </div>
+          {radarCandidates.length ? (
+            <div className="grid gap-3 lg:grid-cols-5">
+              {radarCandidates.map((item) => (
+                <div key={item.ticker} className="rounded-lg border border-slate-700 bg-slate-900 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <TickerHoverCard
+                        ticker={item.ticker}
+                        displayTicker={item.displayTicker || item.ticker}
+                        snapshot={{
+                          stage: item.stage,
+                          score: item.score,
+                          sector: item.sector,
+                          reasons: (language === 'zh' ? item.reasonsZh : item.reasons).slice(0, 2),
+                        }}
+                      />
+                      <p className="mt-1 text-xs text-slate-400">{item.sector}</p>
+                    </div>
+                    <span className="rounded-md bg-cyan-400/15 px-2 py-1 text-xs font-bold text-cyan-200">{item.score.toFixed(1)}</span>
+                  </div>
+                  <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-300">
+                    <span>RS {item.relative60d > 0 ? '+' : ''}{item.relative60d.toFixed(1)}%</span>
+                    <span>Vol {item.volumeRatio.toFixed(2)}x</span>
+                  </div>
+                  <p className="mt-3 line-clamp-3 text-xs leading-5 text-slate-400">
+                    {(language === 'zh' ? item.reasonsZh : item.reasons)?.[0] || (language === 'zh' ? '等待更多确认。' : 'Waiting for more confirmation.')}
+                  </p>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="rounded-lg border border-slate-700 bg-slate-900 p-4 text-sm text-slate-400">
+              {language === 'zh' ? '雷达暂时没有早期候选，或者还在首次扫描中。' : 'No early radar candidates yet, or the first scan is still warming up.'}
+            </div>
+          )}
+        </div>
+
         <ArchitectureCard
           icon={Sigma}
           title="Qlib Layer"
@@ -271,7 +351,21 @@ export default function QuantEconomyPanel() {
               <tbody className="divide-y divide-slate-700">
                 {topInsights.map((insight) => (
                   <tr key={insight.id} className="bg-slate-800/70">
-                    <td className="px-3 py-3 font-bold text-slate-100">{insight.ticker}</td>
+                    <td className="px-3 py-3">
+                      <TickerHoverCard
+                        ticker={insight.ticker}
+                        variant="table"
+                        snapshot={{
+                          stage: sourceLabel[insight.source_model] || labelize(insight.source_model),
+                          score: Math.abs(insight.magnitude) * insight.confidence * 100,
+                          reasons: [
+                            language === 'zh'
+                              ? `${sourceLabel[insight.source_model] || labelize(insight.source_model)} 给出 ${insight.direction} 信号，置信度 ${pct(insight.confidence, 0)}。`
+                              : `${sourceLabel[insight.source_model] || labelize(insight.source_model)} emitted a ${insight.direction} signal with ${pct(insight.confidence, 0)} confidence.`,
+                          ],
+                        }}
+                      />
+                    </td>
                     <td className="px-3 py-3 text-slate-300">{sourceLabel[insight.source_model] || labelize(insight.source_model)}</td>
                     <td className="px-3 py-3">
                       <DirectionBadge direction={insight.direction} />
@@ -327,7 +421,19 @@ export default function QuantEconomyPanel() {
             {topRebalance.map((item) => (
               <div key={item.ticker} className="grid grid-cols-[96px_1fr_80px] items-center gap-3 rounded-lg border border-slate-700 bg-slate-900 p-3">
                 <div>
-                  <p className="font-bold text-slate-100">{item.ticker}</p>
+                  <TickerHoverCard
+                    ticker={item.ticker}
+                    variant="table"
+                    snapshot={{
+                      stage: item.action.toUpperCase(),
+                      score: Math.abs(item.drift_pct),
+                      reasons: [
+                        language === 'zh'
+                          ? `当前 ${item.current_pct.toFixed(1)}%，目标 ${item.target_pct.toFixed(1)}%，偏离 ${item.drift_pct.toFixed(2)}%。`
+                          : `Current ${item.current_pct.toFixed(1)}%, target ${item.target_pct.toFixed(1)}%, drift ${item.drift_pct.toFixed(2)}%.`,
+                      ],
+                    }}
+                  />
                   <ActionBadge action={item.action} />
                 </div>
                 <div className="h-2 overflow-hidden rounded-full bg-slate-700">

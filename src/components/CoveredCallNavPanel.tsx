@@ -16,6 +16,7 @@ import {
 } from '@mui/material';
 import { RefreshCw, TrendingDown } from 'lucide-react';
 import InfoTip from './InfoTip';
+import TickerHoverCard from './TickerHoverCard';
 import { useLanguage } from '../i18n';
 
 type Verdict = 'DRIP recommended' | 'Take cash' | 'Consider selling';
@@ -215,7 +216,25 @@ export default function CoveredCallNavPanel() {
               <TableBody>
                 {rows.map((report) => (
                   <TableRow key={report.ticker}>
-                    <TableCell sx={{ color: '#f8fafc', borderColor, fontWeight: 800 }}>{report.ticker}</TableCell>
+                    <TableCell sx={{ color: '#f8fafc', borderColor, fontWeight: 800 }}>
+                      <TickerHoverCard
+                        ticker={report.ticker}
+                        variant="table"
+                        snapshot={{
+                          stage: categoryLabel(report.category),
+                          score: report.real_yield_pct,
+                          sector: categoryLabel(report.category),
+                          reasons: [
+                            language === 'zh'
+                              ? `表面分红率 ${pct(report.headline_yield_pct)}，扣除 NAV 损耗后真实收益约 ${pct(report.real_yield_pct)}。`
+                              : `Headline yield is ${pct(report.headline_yield_pct)} and estimated real yield after NAV erosion is ${pct(report.real_yield_pct)}.`,
+                          ],
+                          risks: report.data_quality === 'limited'
+                            ? [report.data_quality_reason || (language === 'zh' ? 'NAV 或分红历史数据不足。' : 'NAV or dividend history is limited.')]
+                            : [],
+                        }}
+                      />
+                    </TableCell>
                     <TableCell sx={{ color: '#cbd5e1', borderColor }}>{money(report.current_market_value)}</TableCell>
                     <TableCell sx={{ color: '#cbd5e1', borderColor }}>{categoryLabel(report.category)}</TableCell>
                     <TableCell sx={{ color: '#cbd5e1', borderColor }}>{pct(report.headline_yield_pct)}</TableCell>

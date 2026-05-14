@@ -4,6 +4,7 @@ import BfiPanel from './BfiPanel';
 import CoveredCallNavPanel from './CoveredCallNavPanel';
 import DividendWindowPanel from './DividendWindowPanel';
 import MacroPanel from './MacroPanel';
+import MarketRadarPanel from './MarketRadarPanel';
 import QuantEconomyPanel from './QuantEconomyPanel';
 import SettingsPanel from './SettingsPanel';
 import SpendingDashboard from './SpendingDashboard';
@@ -75,6 +76,7 @@ export default function Dashboard() {
     >
       {viewMode === 'dashboard' && <HomeDashboard exchangeRate={exchangeRate} />}
       {viewMode === 'quant' && <QuantEconomyPanel />}
+      {viewMode === 'market-radar' && <MarketRadarPanel />}
       {viewMode === 'bfi' && <BfiPanel useV2 />}
       {viewMode === 'macro' && <MacroPanel />}
       {viewMode === 'cc-nav' && <CoveredCallNavPanel />}

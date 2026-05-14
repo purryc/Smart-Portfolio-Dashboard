@@ -10,6 +10,7 @@ import {
   LineChart,
   PieChart,
   BrainCircuit,
+  Radar,
   Settings,
   Signal,
   TrendingDown,
@@ -41,6 +42,7 @@ export default function Sidebar({ activeView, collapsed, onCollapsedChange, onNa
       label: t('analysis'),
       icon: LineChart,
       items: [
+        { view: 'market-radar', label: t('marketRadar'), description: '板块走强与个股早期异动', icon: Radar },
         { view: 'quant', label: t('quantEconomy'), description: '因子、Insight、风险与调仓流水线', icon: BrainCircuit },
         { view: 'bfi', label: t('bfiScores'), description: 'Butterfly 因子影响评分', icon: Signal },
         { view: 'macro', label: t('macroSignals'), description: '预测市场与宏观信号', icon: BarChart3 },
